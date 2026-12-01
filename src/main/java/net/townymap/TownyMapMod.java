@@ -4552,6 +4552,31 @@ public class TownyMapMod implements ClientModInitializer {
      * /players endpoint, and querying all 60k would be ~600 batched calls. So this enriches just the
      * players currently online (usually a few hundred, so one to four batches) and refreshes each minute.
      */
+    private static volatile java.util.Set<String> onlineNamesCache = java.util.Set.of();
+    private static volatile long onlineNamesAtMs = 0L;
+
+    /**
+     * Lower-cased names of everyone the map is currently showing, across every world.
+     *
+     * <p>Costs nothing extra. These are the player markers already fetched for the map itself, so
+     * knowing who is online is a matter of reading what is in hand rather than asking anybody.
+     *
+     * <p>Cached for a second because the panel asks once a frame and the answer cannot meaningfully
+     * change in that time -- the feed behind it only republishes about once a second anyway.
+     */
+    public static java.util.Set<String> onlineNames() {
+        long now = System.currentTimeMillis();
+        if (now - onlineNamesAtMs < 1000L) return onlineNamesCache;
+        if (apiClient == null) return onlineNamesCache;
+        java.util.Set<String> out = new java.util.HashSet<>();
+        for (PlayerMarker m : apiClient.getAllPlayers()) {
+            if (m.name() != null && !m.name().isBlank()) out.add(m.name().toLowerCase(Locale.ROOT));
+        }
+        onlineNamesCache = java.util.Set.copyOf(out);
+        onlineNamesAtMs = now;
+        return onlineNamesCache;
+    }
+
     public static java.util.Map<String, net.townymap.model.EarthMcPlayerData> onlinePlayerStats() {
         long now = System.currentTimeMillis();
         // 2 minutes rather than 1: the online set barely changes in that window, and this is fetched

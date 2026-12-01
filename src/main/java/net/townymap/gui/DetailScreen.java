@@ -55,8 +55,22 @@ public class DetailScreen extends Screen {
     /** Flag chips: filled when on, outlined when off. */
     public record Chips(List<String> labels, List<Boolean> states) implements Block {}
     public record Rule() implements Block {}
-    /** Collapsible list of clickable names. */
-    public record NameList(String title, List<Ref> refs) implements Block {}
+    /**
+      * Collapsible list of clickable names.
+      *
+      * <p>{@code online} holds the lower-cased names among them that were online when the page was
+      * built, which is empty for anything that is not a list of players.
+      */
+     public record NameList(String title, List<Ref> refs, java.util.Set<String> online) implements Block {
+         public NameList(String title, List<Ref> refs) { this(title, refs, java.util.Set.of()); }
+
+         public int onlineCount() {
+             if (online.isEmpty()) return 0;
+             int n = 0;
+             for (Ref r : refs) if (online.contains(r.name().toLowerCase(java.util.Locale.ROOT))) n++;
+             return n;
+         }
+     }
     /** Collapsible list of plain text lines (warps, pacts). */
     public record LineList(String title, List<String> lines) implements Block {}
     /** One rank and the players holding it. */
@@ -622,7 +636,17 @@ public class DetailScreen extends Screen {
             ctx.text(this.font, (isOpen ? "\u25be " : "\u25b8 ") + title, cLeft + 6, y,
                     isOpen ? 0xFFFFFFFF : VALUE, false);
             String c = String.valueOf(count);
-            ctx.text(this.font, c, cRight - this.font.width(c), y, LABEL, false);
+            int cx = cRight - this.font.width(c);
+            ctx.text(this.font, c, cx, y, LABEL, false);
+            // Beside the total, so "how many of them are about" is answerable without opening the
+            // list at all -- which for a nation of two hundred is the only way it gets answered.
+            if (body instanceof NameList nl) {
+                int on = nl.onlineCount();
+                if (on > 0) {
+                    String s = on + " online";
+                    ctx.text(this.font, s, cx - 6 - this.font.width(s), y, ON_FG, false);
+                }
+            }
             hits.add(new Hit(cLeft - 5, y - 2, cRight + 3, y + 11, null, title));
             y += 14;
             if (!isOpen) return y;
@@ -638,7 +662,10 @@ public class DetailScreen extends Screen {
                 if (x + w > cRight) { x = cLeft + 10; y += LINE; }
                 boolean hot = mouseX >= x && mouseX < x + w && mouseY >= y - 1 && mouseY < y + 9
                         && mouseY >= bodyTop() && mouseY < bodyBottom();
-                ctx.text(this.font, txt, x, y, hot ? HOVER : LINK, false);
+                boolean isOn = nl.online().contains(ref.name().toLowerCase(java.util.Locale.ROOT));
+                // The same green the flag chips use for "on", rather than a new colour meaning the
+                // same thing. Hovering still wins, so a name never stops showing it is clickable.
+                ctx.text(this.font, txt, x, y, hot ? HOVER : isOn ? ON_FG : LINK, false);
                 hits.add(new Hit(x, y - 1, x + w, y + 9, ref, null));
                 x += w + 4;
             }

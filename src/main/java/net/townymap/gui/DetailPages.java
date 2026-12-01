@@ -74,7 +74,30 @@ public final class DetailPages {
     }
 
     private static void addNames(List<DetailScreen.Block> blocks, String title, List<String> names, Kind kind) {
-        if (names != null && !names.isEmpty()) blocks.add(new NameList(title, refs(names, kind)));
+        if (names == null || names.isEmpty()) return;
+        if (kind != Kind.PLAYER) { blocks.add(new NameList(title, refs(names, kind))); return; }
+
+        // Not in an archive. Those pages are a roster from some past date, and marking a name
+        // green because that player happens to be online today would be answering a question
+        // nobody asked of a snapshot that cannot know it.
+        java.util.Set<String> online = TownyMapMod.isArchiveMode()
+                ? java.util.Set.of() : TownyMapMod.onlineNames();
+        List<String> ordered = names;
+        // Online first. A colour is enough to spot three names in twenty, and no use at all for
+        // three in two hundred: the ones worth finding would be scattered down a wall of grey.
+        if (!online.isEmpty()) {
+            List<String> on = new ArrayList<>();
+            List<String> off = new ArrayList<>();
+            for (String n : names) {
+                (online.contains(n.toLowerCase(Locale.ROOT)) ? on : off).add(n);
+            }
+            if (!on.isEmpty()) {
+                ordered = new ArrayList<>(names.size());
+                ordered.addAll(on);
+                ordered.addAll(off);
+            }
+        }
+        blocks.add(new NameList(title, refs(ordered, kind), online));
     }
 
     /**

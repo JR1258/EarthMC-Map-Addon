@@ -59,18 +59,17 @@ public class DetailScreen extends Screen {
     /**
       * Collapsible list of clickable names.
       *
-      * <p>{@code online} holds the lower-cased names among them that were online when the page was
-      * built, which is empty for anything that is not a list of players.
+      * <p>The first {@code onlineCount} of them were online when the page was built, because
+      * {@code DetailPages.addNames} sorts them to the front. Holding a count rather than a set of
+      * names is what makes this cheap: being online becomes an index comparison, with no lookup
+      * and no allocation, which matters because the header is drawn every frame whether the list
+      * is open or not. Asking a set instead cost a lower-cased copy of every name in the list, 60
+      * times a second -- unnoticeable for five outlaws and crippling for two hundred residents.
       */
-     public record NameList(String title, List<Ref> refs, java.util.Set<String> online) implements Block {
-         public NameList(String title, List<Ref> refs) { this(title, refs, java.util.Set.of()); }
+     public record NameList(String title, List<Ref> refs, int onlineCount) implements Block {
+         public NameList(String title, List<Ref> refs) { this(title, refs, 0); }
 
-         public int onlineCount() {
-             if (online.isEmpty()) return 0;
-             int n = 0;
-             for (Ref r : refs) if (online.contains(r.name().toLowerCase(java.util.Locale.ROOT))) n++;
-             return n;
-         }
+         public boolean isOnline(int index) { return index < onlineCount; }
      }
     /** Collapsible list of plain text lines (warps, pacts). */
     public record LineList(String title, List<String> lines) implements Block {}
@@ -663,10 +662,9 @@ public class DetailScreen extends Screen {
                 if (x + w > cRight) { x = cLeft + 10; y += LINE; }
                 boolean hot = mouseX >= x && mouseX < x + w && mouseY >= y - 1 && mouseY < y + 9
                         && mouseY >= bodyTop() && mouseY < bodyBottom();
-                boolean isOn = nl.online().contains(ref.name().toLowerCase(java.util.Locale.ROOT));
                 // The same green the flag chips use for "on", rather than a new colour meaning the
                 // same thing. Hovering still wins, so a name never stops showing it is clickable.
-                ctx.drawText(this.textRenderer, txt, x, y, hot ? HOVER : isOn ? ON_FG : LINK, false);
+                ctx.drawText(this.textRenderer, txt, x, y, hot ? HOVER : nl.isOnline(i) ? ON_FG : LINK, false);
                 hits.add(new Hit(x, y - 1, x + w, y + 9, ref, null));
                 x += w + 4;
             }

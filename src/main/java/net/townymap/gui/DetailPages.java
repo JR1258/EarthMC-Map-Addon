@@ -82,22 +82,26 @@ public final class DetailPages {
         // nobody asked of a snapshot that cannot know it.
         java.util.Set<String> online = TownyMapMod.isArchiveMode()
                 ? java.util.Set.of() : TownyMapMod.onlineNames();
+        // Online first, and the count travels with the list instead of the names. Sorting earns
+        // its keep twice over: a colour is enough to spot three names in twenty and no use at all
+        // for three in two hundred, and once they are at the front, drawing one green is a
+        // comparison against an index rather than a set lookup on every frame.
         List<String> ordered = names;
-        // Online first. A colour is enough to spot three names in twenty, and no use at all for
-        // three in two hundred: the ones worth finding would be scattered down a wall of grey.
+        int onlineCount = 0;
         if (!online.isEmpty()) {
             List<String> on = new ArrayList<>();
             List<String> off = new ArrayList<>();
             for (String n : names) {
                 (online.contains(n.toLowerCase(Locale.ROOT)) ? on : off).add(n);
             }
-            if (!on.isEmpty()) {
+            onlineCount = on.size();
+            if (onlineCount > 0) {
                 ordered = new ArrayList<>(names.size());
                 ordered.addAll(on);
                 ordered.addAll(off);
             }
         }
-        blocks.add(new NameList(title, refs(ordered, kind), online));
+        blocks.add(new NameList(title, refs(ordered, kind), onlineCount));
     }
 
     /**

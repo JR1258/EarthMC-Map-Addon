@@ -4501,21 +4501,38 @@ public class TownyMapMod implements ClientModInitializer {
     private static volatile long onlineNamesAtMs = 0L;
 
     /**
-     * Lower-cased names of everyone the map is currently showing, across every world.
+     * Lower-cased names of everyone currently online, for marking a roster.
      *
-     * <p>Costs nothing extra. These are the player markers already fetched for the map itself, so
-     * knowing who is online is a matter of reading what is in hand rather than asking anybody.
+     * <p>The server's own player list comes first, because the live map is not a list of who is
+     * online and was never meant to be one: EarthMC lets a player hide from it, and anyone who has
+     * is absent from the feed while being perfectly well connected. Marking a nation's roster from
+     * the map alone therefore left out a lot of people who were plainly there. The tab list has
+     * them, costs nothing, and updates the moment somebody joins.
      *
-     * <p>Cached for a second because the panel asks once a frame and the answer cannot meaningfully
-     * change in that time -- the feed behind it only republishes about once a second anyway.
+     * <p>The map feed is unioned in rather than dropped. If a server ever trims what it sends to
+     * the tab list, whoever the map is drawing is still online by definition, and two incomplete
+     * answers put together are better than either.
+     *
+     * <p>Cached for a second because the panel asks once a frame and neither source moves faster.
      */
     public static java.util.Set<String> onlineNames() {
         long now = System.currentTimeMillis();
         if (now - onlineNamesAtMs < 1000L) return onlineNamesCache;
-        if (apiClient == null) return onlineNamesCache;
         java.util.Set<String> out = new java.util.HashSet<>();
-        for (PlayerMarker m : apiClient.getAllPlayers()) {
-            if (m.name() != null && !m.name().isBlank()) out.add(m.name().toLowerCase(Locale.ROOT));
+        MinecraftClient client = MinecraftClient.getInstance();
+        var handler = client == null ? null : client.getNetworkHandler();
+        if (handler != null) {
+            // One pass over the tab list. Asking it per name walks the whole thing each time, which
+            // on a list running to hundreds is what made the first version of this crawl.
+            for (var info : handler.getPlayerList()) {
+                String n = info.getProfile().name();
+                if (n != null && !n.isBlank()) out.add(n.toLowerCase(Locale.ROOT));
+            }
+        }
+        if (apiClient != null) {
+            for (PlayerMarker m : apiClient.getAllPlayers()) {
+                if (m.name() != null && !m.name().isBlank()) out.add(m.name().toLowerCase(Locale.ROOT));
+            }
         }
         onlineNamesCache = java.util.Set.copyOf(out);
         onlineNamesAtMs = now;

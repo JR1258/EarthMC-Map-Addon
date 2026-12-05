@@ -35,11 +35,6 @@ public final class BlocklistClient {
     private static final String URL =
             "https://raw.githubusercontent.com/JR1258/EarthMC-Map-Addon/1.21.11/docs/blocklist.json";
 
-    private final HttpClient http = HttpClient.newBuilder()
-            .connectTimeout(Duration.ofSeconds(8))
-            .followRedirects(HttpClient.Redirect.NORMAL)
-            .build();
-
     /** Lower-cased UUIDs and nation names, plus the message shown to anyone matched. */
     public record Blocklist(Set<String> uuids, Set<String> nations, String message) {
         public boolean isEmpty() { return uuids.isEmpty() && nations.isEmpty(); }
@@ -50,7 +45,7 @@ public final class BlocklistClient {
     public CompletableFuture<Blocklist> fetch() {
         return CompletableFuture.supplyAsync(() -> {
             try {
-                HttpResponse<String> r = http.send(
+                HttpResponse<String> r = net.townymap.util.HttpStack.client().send(
                         HttpRequest.newBuilder(URI.create(URL))
                                 .timeout(Duration.ofSeconds(10))
                                 .header("User-Agent", "JR1258/EarthMC-Map-Addon blocklist")

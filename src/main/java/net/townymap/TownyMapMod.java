@@ -2356,11 +2356,15 @@ public class TownyMapMod implements ClientModInitializer {
     private static volatile long lastXaeroSyncAttemptMs = 0;
     private static volatile boolean loggedXaeroNotReady = false;
 
+    /** Ticks the world map has been open and running, which a stalled client does not accumulate. */
+    private static int mapOpenTicks = 0;
+    /** Five seconds of a client that is actually ticking, which is many frames of a map that draws. */
+    private static final int HOOK_GRACE_TICKS = 100;
+
     private static volatile long lastWorldMapInjectMs = 0;
     private static volatile long lastWorldMapSurfaceMs = 0;
     private static volatile boolean warnedInjectsDead = false;
     private static volatile boolean warnedSurfaceDead = false;
-    private static volatile long mapOpenSinceMs = 0;
 
     /** Called from each GuiMap inject, so we can tell whether they are actually running. */
     public static void noteWorldMapInjectAlive() {
@@ -2402,14 +2406,25 @@ public class TownyMapMod implements ClientModInitializer {
         // isWorldMapOpen(), not isWorldMapScreenActive(): the latter counts Xaero's settings and
         // waypoint dialogs as the map, and only GuiMap runs our injects. Sitting in Xaero's own
         // world-map options for two seconds used to be enough to be told Xaero was incompatible.
-        if (!isWorldMapOpen()) { mapOpenSinceMs = 0; return; }
+        if (!isWorldMapOpen()) { mapOpenTicks = 0; return; }
         long now = System.currentTimeMillis();
-        if (mapOpenSinceMs == 0) mapOpenSinceMs = now;
-        // Give the screen two seconds to draw a frame before judging it.
-        if (now - mapOpenSinceMs < 2000L) return;
+        // Counted in ticks, not wall-clock seconds, and this is the whole point of the rewrite.
+        //
+        // The old version waited two seconds by the clock and then asked whether an inject had run
+        // recently. A client that stalls -- and one waiting out a 10s connect timeout stalls -- does
+        // not tick or render while the clock keeps going, so it arrives at the check with the map
+        // open, plenty of seconds elapsed, and no frame drawn since before the stall. That reads
+        // exactly like a dead hook, and it told a user their Xaero was incompatible when it was
+        // nothing of the sort. Ticks only advance when the game is actually running, so a stall
+        // postpones the judgement instead of condemning it.
+        mapOpenTicks++;
+        if (mapOpenTicks < HOOK_GRACE_TICKS) return;
 
-        boolean anyAlive = lastWorldMapInjectMs != 0 && now - lastWorldMapInjectMs < 2000L;
-        boolean surfaceAlive = lastWorldMapSurfaceMs != 0 && now - lastWorldMapSurfaceMs < 2000L;
+        // "Has it ever run", not "has it run lately". A hook that fired once is a hook that applied,
+        // and no amount of later stalling makes that untrue. Staleness was never evidence of
+        // incompatibility -- only of the game being busy.
+        boolean anyAlive = lastWorldMapInjectMs != 0;
+        boolean surfaceAlive = lastWorldMapSurfaceMs != 0;
 
         if (!anyAlive) {
             if (warnedInjectsDead) return;

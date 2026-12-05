@@ -2121,7 +2121,41 @@ public class TownyMapMod implements ClientModInitializer {
         // PREVIOUS world's coordinates, and recording those against the new world would both poison its
         // memory and satisfy the very lookup that is about to read it.
         if (pendingRecentreWorld != null) return;
-        lastCameraByWorld.put(activeWorldKey(), new double[]{worldX, worldZ});
+        lastCameraByWorld.put(cameraKey(activeWorldKey()), new double[]{worldX, worldZ});
+    }
+
+    /**
+     * Key for the remembered camera: the server as well as the world.
+     *
+     * <p>Only the dimension switch read this memory while it was keyed on the world alone, and that
+     * never crosses a server. "Open At: Last Location" does read it on every map open, so without the
+     * address a hop to another server would open its map at the coordinates left on EarthMC.
+     */
+    private static String cameraKey(String world) {
+        Minecraft client = Minecraft.getInstance();
+        ServerData server = client == null ? null : client.getCurrentServer();
+        String host = server == null || server.ip == null ? "singleplayer" : server.ip;
+        return host + "|" + world;
+    }
+
+    /** "Open At" setting: open the world map at the player (Xaero's own behaviour). */
+    public static final int WORLD_MAP_OPEN_PLAYER = 0;
+    /** "Open At" setting: open the world map wherever the camera was last left. */
+    public static final int WORLD_MAP_OPEN_LAST = 1;
+
+    /**
+     * Where a freshly opened world map should put its camera, in world coordinates, or null to let
+     * Xaero centre it on the player.
+     *
+     * <p>Session memory only, per world and per server. Null on the first open of a world, so the
+     * setting costs nothing until there is somewhere to go back to.
+     */
+    public static double[] worldMapOpenCamera() {
+        if (config == null || config.worldMapOpenAt != WORLD_MAP_OPEN_LAST) return null;
+        // A world switch requested the camera already; that is a deliberate aim and outranks this.
+        if (pendingRecentreWorld != null) return null;
+        double[] remembered = lastCameraByWorld.get(cameraKey(activeWorldKey()));
+        return remembered == null ? null : new double[]{remembered[0], remembered[1]};
     }
 
     /**
@@ -2150,7 +2184,7 @@ public class TownyMapMod implements ClientModInitializer {
         }
         // Where they left it last, so switching back and forth does not keep yanking the view; the
         // claim centre is only the opening position for a world not visited yet this session.
-        double[] remembered = lastCameraByWorld.get(world);
+        double[] remembered = lastCameraByWorld.get(cameraKey(world));
         if (remembered != null) {
             pendingRecentreWorld = null;
             return remembered;

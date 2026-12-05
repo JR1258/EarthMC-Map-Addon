@@ -266,6 +266,15 @@ public class TownyMapConfig {
       * cycling back round to Auto resumes it.
       */
     public int mapWorldMode = 0;
+    /**
+     * Where the world map opens: 0 = the player's location, 1 = wherever the camera was last left.
+     *
+     * <p>Xaero only has the first behaviour -- it sets its reset-on-open flag in the GuiMap constructor
+     * unconditionally -- so 0 is the default and changes nothing. 1 is remembered per world and per
+     * server for the session only; nothing is written here, so a restart opens at the player again.
+     * Xaero's own "attach camera" lock still wins either way: that switch means "follow me".
+     */
+    public int worldMapOpenAt = 0;
     public int squaremapMaxZoom    = 5;
 
     // ── Computed URLs ────────────────────────────────────────────────────────
@@ -401,6 +410,10 @@ public class TownyMapConfig {
         }
         if (mapWorldMode < 0 || mapWorldMode > 2) {
             mapWorldMode = 0;
+            changed = true;
+        }
+        if (worldMapOpenAt < 0 || worldMapOpenAt > 1) {
+            worldMapOpenAt = 0;
             changed = true;
         }
         if (borderOverlayMode < 0 || borderOverlayMode > 2) {

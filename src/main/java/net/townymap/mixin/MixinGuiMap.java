@@ -185,6 +185,41 @@ public abstract class MixinGuiMap {
     private void onExtractRenderStateHead(GuiGraphicsExtractor ctx, int mouseX, int mouseY,
                                           float delta, CallbackInfo ci) {
         TownyMapMod.noteWorldMapInjectAlive();
+        restoreCameraOnOpen();
+    }
+
+    /** One shot per GuiMap: the camera restore only concerns the first frame this instance draws. */
+    @org.spongepowered.asm.mixin.Unique
+    private boolean townymap$cameraRestoreDone = false;
+
+    /**
+     * "Open At: Last Location" -- puts the camera back where it was left rather than on the player.
+     *
+     * <p>Xaero has no such setting: its constructor sets shouldResetCameraPos unconditionally, so every
+     * open snaps to the player. Clearing that flag with the camera already written is all it takes.
+     *
+     * <p>This has to be the HEAD of extractRenderState and nowhere else. Xaero's snap is near the top of
+     * that method and everything the map draws reads cameraX after it, so restoring from either of our
+     * later anchors would show one frame at the player's position -- and renderPreDropdown records the
+     * camera for this world, which would have overwritten the very value we came to read.
+     *
+     * <p>The attached-camera lock wins while the map shows the world the player is in: that switch
+     * means "follow me", and someone who turned it on is asking for the player's position whatever
+     * this setting says. Off-world it is ignored, because applyPendingRecentre clears it a few lines
+     * later anyway -- honouring it there would only mean one frame drawn at the player's coordinates
+     * in a world they are not standing in.
+     */
+    private void restoreCameraOnOpen() {
+        if (townymap$cameraRestoreDone) return;
+        townymap$cameraRestoreDone = true;   // one attempt, whether or not there was anywhere to go
+        if (attachedCamera && !TownyMapMod.pinWorldMapCamera()) return;
+        double[] camera = TownyMapMod.worldMapOpenCamera();
+        if (camera == null) return;
+        double dimScale = TownyMapMod.worldMapCoordinateScale();
+        if (dimScale <= 0.0) return;
+        cameraX = camera[0] / dimScale;
+        cameraZ = camera[1] / dimScale;
+        shouldResetCameraPos = false;
     }
 
     @Inject(require = 0, method = "renderPreDropdown", at = @At("HEAD"), remap = false)

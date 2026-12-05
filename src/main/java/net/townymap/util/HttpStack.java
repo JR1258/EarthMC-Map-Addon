@@ -41,8 +41,20 @@ public final class HttpStack {
         Family(String label) { this.label = label; }
     }
 
-    /** Long enough to cross an ocean, short enough that a dead family is not a visible stall. */
-    private static final int PROBE_TIMEOUT_MS = 3_000;
+    /**
+     * Long enough that a busy network is not mistaken for a broken one.
+     *
+     * <p>Three seconds was not. A client already waiting out several connect timeouts is a client
+     * whose probe can fail for reasons that have nothing to do with the address family, and a
+     * single such failure was enough to condemn a family that worked perfectly well.
+     */
+    private static final int PROBE_TIMEOUT_MS = 6_000;
+
+    /** Each family gets a second chance before being written off; transient failures do not repeat. */
+    private static final int PROBE_ATTEMPTS = 2;
+
+    /** Connect failures tolerated after a switch before concluding the switch was a mistake. */
+    private static final int FAILURES_BEFORE_REVERT = 3;
     private static final Duration CONNECT_TIMEOUT = Duration.ofSeconds(10);
 
     private static volatile Family family = Family.DUAL;
@@ -50,6 +62,10 @@ public final class HttpStack {
     /** Set once a probe has run, so a genuinely unreachable server is not re-probed on every request. */
     private static volatile boolean probed = false;
     private static volatile String diagnosis = null;
+    /** Failures seen since switching, which is how a wrong switch is noticed and undone. */
+    private static int failuresSinceSwitch = 0;
+    /** Set once a switch has been tried and withdrawn; there is no third guess. */
+    private static boolean switchAbandoned = false;
 
     private HttpStack() {}
 
@@ -102,7 +118,23 @@ public final class HttpStack {
      * @return true if the family changed, so the caller's request is worth retrying.
      */
     public static synchronized boolean onConnectFailure(String host) {
-        if (probed || host == null || host.isBlank()) return false;
+        if (host == null || host.isBlank()) return false;
+
+        // Already switched and still failing. The switch was wrong -- a probe can succeed on one
+        // family and fail on the other for reasons that are nothing to do with either, especially
+        // on a network that is already struggling, which is exactly when this code runs. Undo it
+        // rather than leave everything pinned to a family that was chosen on bad evidence.
+        if (family != Family.DUAL) {
+            if (++failuresSinceSwitch < FAILURES_BEFORE_REVERT) return false;
+            LOGGER.warn("[TownyMap] Still failing after moving to {}, so that was not the problem."
+                    + " Going back to the system default and leaving it alone.", family.label);
+            family = Family.DUAL;
+            client = build(Family.DUAL);
+            diagnosis = null;
+            switchAbandoned = true;
+            return true;
+        }
+        if (probed || switchAbandoned) return false;
         probed = true;
         Probe v4 = probe(host, false);
         Probe v6 = probe(host, true);
@@ -113,6 +145,7 @@ public final class HttpStack {
         boolean useV6 = v6 == Probe.OK && v4 == Probe.UNREACHABLE;
         if (!useV4 && !useV6) return false;
         Family pick = useV4 ? Family.IPV4 : Family.IPV6;
+        failuresSinceSwitch = 0;
         diagnosis = useV4 ? "IPv6 is not working on this network" : "IPv4 is not working on this network";
         family = pick;
         client = build(pick);
@@ -129,15 +162,19 @@ public final class HttpStack {
     private static Probe probe(String host, boolean wantV6) {
         boolean any = false;
         try {
-            for (InetAddress a : InetAddress.getAllByName(host)) {
-                if ((a instanceof Inet6Address) != wantV6) continue;
-                any = true;
-                try (Socket s = new Socket()) {
-                    s.connect(new InetSocketAddress(a, 443), PROBE_TIMEOUT_MS);
-                    return Probe.OK;
-                } catch (Exception ignored) {
-                    // Try the next address of this family before giving up on the family itself.
+            for (int attempt = 0; attempt < PROBE_ATTEMPTS; attempt++) {
+                for (InetAddress a : InetAddress.getAllByName(host)) {
+                    if ((a instanceof Inet6Address) != wantV6) continue;
+                    any = true;
+                    try (Socket s = new Socket()) {
+                        s.connect(new InetSocketAddress(a, 443), PROBE_TIMEOUT_MS);
+                        return Probe.OK;
+                    } catch (Exception ignored) {
+                        // Try the next address of this family, then the whole family again, before
+                        // writing it off. One refused connection is weather, not climate.
+                    }
                 }
+                if (!any) break;   // nothing of this family to retry
             }
         } catch (Exception ignored) {
             // Resolution failed, which is a different problem and not one a family switch fixes.

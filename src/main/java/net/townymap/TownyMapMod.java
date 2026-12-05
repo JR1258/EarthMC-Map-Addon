@@ -580,9 +580,13 @@ public class TownyMapMod implements ClientModInitializer {
         }
 
         long ok = apiClient.lastClaimsSuccessMs();
+        // The reason, where there is one. Without it this line sends everyone to the same place --
+        // restart, reinstall, ask in Discord -- for problems with nothing in common.
+        String why = apiClient.claimsFailure();
+        String reason = why == null || why.isBlank() ? "" : " (" + why + ")";
         if (ok == 0) {
             return apiClient.isClaimsFetchFailing()
-                    ? new MapDataStatus("Claims unavailable", STATUS_BAD)
+                    ? new MapDataStatus("Claims unavailable" + reason, STATUS_BAD)
                     : new MapDataStatus("Loading claims...", STATUS_OK);
         }
         long ageSec = Math.max(0, (System.currentTimeMillis() - ok) / 1000L);
@@ -591,7 +595,8 @@ public class TownyMapMod implements ClientModInitializer {
                 : (ageSec / 3600) + "h ago";
 
         if (apiClient.isClaimsFetchFailing()) {
-            return new MapDataStatus("Claims " + age + " (refresh failed)", STATUS_BAD);
+            return new MapDataStatus("Claims " + age
+                    + (reason.isEmpty() ? " (refresh failed)" : reason), STATUS_BAD);
         }
         int refused = renderer != null ? renderer.tileRefusalStatus() : 0;
         if (refused != 0) {

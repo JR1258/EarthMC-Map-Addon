@@ -281,6 +281,11 @@ public class TownyMapConfigScreen extends Screen {
                         v -> cfg.mapWorldMode = v),
                 () -> cfg.mapWorldMode == DEFAULTS.mapWorldMode,
                 () -> cfg.mapWorldMode = DEFAULTS.mapWorldMode);
+        option("Open Map At", cycle(cfg.worldMapOpenAt, new int[]{0, 1},
+                        TownyMapConfigScreen::worldMapOpenAtText,
+                        v -> cfg.worldMapOpenAt = v),
+                () -> cfg.worldMapOpenAt == DEFAULTS.worldMapOpenAt,
+                () -> cfg.worldMapOpenAt = DEFAULTS.worldMapOpenAt);
         option("Data Freshness Line", onOff(cfg.dataStatusEnabled, v -> cfg.dataStatusEnabled = v),
                 () -> cfg.dataStatusEnabled == DEFAULTS.dataStatusEnabled,
                 () -> cfg.dataStatusEnabled = DEFAULTS.dataStatusEnabled);
@@ -1079,6 +1084,13 @@ public class TownyMapConfigScreen extends Screen {
     }
 
     /** Auto follows the dimension you are in; the others pin the map to one squaremap world. */
+    private static Text worldMapOpenAtText(Integer mode) {
+        return Text.literal(switch (mode) {
+            case 1 -> "Last Location";
+            default -> "My Location";
+        });
+    }
+
     private static Text mapWorldModeText(Integer mode) {
         return Text.literal(switch (mode) {
             case 1 -> "Terra Nostra";

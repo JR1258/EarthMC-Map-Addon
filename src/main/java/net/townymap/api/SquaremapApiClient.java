@@ -230,6 +230,15 @@ public class SquaremapApiClient {
     /** Unique instance: get() returns this when the server said 304, so it is distinct from any body. */
     private static final String NOT_MODIFIED = new String("__not_modified__");
     private volatile boolean markerFetchFailing = false;
+
+    /**
+     * Why the claims fetch last failed, in a few words, or null when it is working.
+     *
+     * <p>"Claims unavailable" on its own is a dead end for whoever has to act on it: a timeout, a
+     * blocked host and an HTTP 403 all read identically, and only one of them is anybody's fault.
+     * The reason was already being logged -- it was just thrown away before reaching the screen.
+     */
+    private volatile String markerFailure = null;
     private volatile long lastMarkerTickCheckMs = 0;
     private volatile long lastPlayerFetchMs = 0;
 
@@ -358,6 +367,7 @@ public class SquaremapApiClient {
     public long lastClaimsSuccessMs()           { return lastMarkerSuccessMs; }
     /** True if the most recent claims fetch failed; cleared by the next one that succeeds. */
     public boolean isClaimsFetchFailing()       { return markerFetchFailing; }
+    public String claimsFailure()               { return markerFailure; }
     public void setArchiveTowns(List<TownData> t) { archiveTowns = t == null ? null : List.copyOf(t); }
     public void clearArchive()                  { archiveTowns = null; lastMarkerFetchMs = 0; }
     /** Resident count parsed from the squaremap popup, or -1 if that town's popup had none. */
@@ -651,11 +661,12 @@ public class SquaremapApiClient {
      * than being mistaken for the new world's data -- and is worth keeping, not discarding.
      */
     private void fetchMarkersFor(String world) {
-        String json = get(config.markersUrl(world));
+        String json = get(config.markersUrl(world), reason -> markerFailure = reason);
         if (json == NOT_MODIFIED) {
             // Unchanged is a success: the data on screen is current, there was just nothing to send.
             lastMarkerSuccessMs = System.currentTimeMillis();
             markerFetchFailing = false;
+            markerFailure = null;
             return;
         }
         if (json == null) {
@@ -680,6 +691,7 @@ public class SquaremapApiClient {
         markersByWorld = Map.copyOf(nextMeta);
         lastMarkerSuccessMs = System.currentTimeMillis();
         markerFetchFailing = false;
+        markerFailure = null;
         if (updated != current) TownyMapMod.onTownMarkersUpdated();
     }
 
@@ -863,7 +875,14 @@ public class SquaremapApiClient {
      * marginal connection shows up as "Connection reset" or a timed-out tile part way through -- the
      * transfer simply does not finish. squaremap has always offered gzip; we just never asked.
      */
-    private String get(String url) {
+    private String get(String url) { return get(url, null); }
+
+    /**
+     * @param onFailure told why, in a few words, when this returns null. Passed in rather than kept
+     *                  in a field because this method serves claims, the player feed and the tile
+     *                  settings, and a shared field would have each overwriting the others' reason.
+     */
+    private String get(String url, java.util.function.Consumer<String> onFailure) {
         // Serves two hosts since 2026-11-03: squaremap for claims and imagery, EarthMC's API host for
         // the player feed that replaced tiles/players.json. Neither is authenticated.
         try {
@@ -893,10 +912,31 @@ public class SquaremapApiClient {
                 return decodeBody(resp);
             }
             LOGGER.warn("[TownyMap] HTTP {} from {}", resp.statusCode(), url);
+            if (onFailure != null) onFailure.accept("HTTP " + resp.statusCode());
         } catch (Exception e) {
             LOGGER.warn("[TownyMap] Request failed for {}: {}", url, e.getMessage());
+            if (onFailure != null) onFailure.accept(describe(e));
         }
         return null;
+    }
+
+    /**
+     * A failure in words a player can act on.
+     *
+     * <p>The exception's own message is either empty or a class name and a host, neither of which
+     * tells somebody whether to wait, check their firewall, or report it.
+     */
+    private static String describe(Exception e) {
+        if (e instanceof java.net.http.HttpTimeoutException
+                || e instanceof java.net.SocketTimeoutException) return "timed out";
+        if (e instanceof java.net.UnknownHostException) return "host not found";
+        if (e instanceof java.net.ConnectException) return "connection refused";
+        if (e instanceof javax.net.ssl.SSLException) return "TLS error";
+        if (e instanceof java.io.IOException && e.getMessage() != null
+                && e.getMessage().toLowerCase(java.util.Locale.ROOT).contains("reset")) {
+            return "connection reset";
+        }
+        return e.getClass().getSimpleName();
     }
 
     /** Inflates the body when the server honoured our gzip request; returns plain text otherwise. */

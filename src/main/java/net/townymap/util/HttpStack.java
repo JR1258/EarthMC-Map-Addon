@@ -63,13 +63,26 @@ public final class HttpStack {
     private static volatile boolean probed = false;
     private static volatile String diagnosis = null;
     /** Failures seen since switching, which is how a wrong switch is noticed and undone. */
-    private static int failuresSinceSwitch = 0;
+    private static volatile int failuresSinceSwitch = 0;
     /** Set once a switch has been tried and withdrawn; there is no third guess. */
     private static boolean switchAbandoned = false;
 
     private HttpStack() {}
 
     public static HttpClient client() { return client; }
+
+    /**
+     * Called when a request completes, which is what makes a correct switch stick.
+     *
+     * <p>Without it the failure count only ever rose. A machine whose IPv4 really is switched off
+     * -- which is what this exists for, and has now happened to a real player -- would move to
+     * IPv6, work perfectly for an hour, collect three unrelated blips along the way and then be
+     * dragged back to a family that cannot connect at all. Three failures in a row means the
+     * switch was wrong; three failures spread across a working session means nothing.
+     */
+    public static void noteSuccess() {
+        if (failuresSinceSwitch != 0) failuresSinceSwitch = 0;
+    }
     public static Family family()     { return family; }
 
     /** A short phrase naming a broken family, or null while nothing is known to be wrong. */

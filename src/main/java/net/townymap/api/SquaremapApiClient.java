@@ -943,7 +943,11 @@ public class SquaremapApiClient {
     }
 
     private String unwrap(Fetch f, String url, java.util.function.Consumer<String> onFailure) {
-        if (f.failure() == null) return f.body();
+        if (f.failure() == null) {
+            // The far end answered, so whatever path carried it is working.
+            net.townymap.util.HttpStack.noteSuccess();
+            return f.body();
+        }
         LOGGER.warn("[TownyMap] {} from {}", f.failure(), url);
         if (onFailure != null) onFailure.accept(f.failure());
         return null;

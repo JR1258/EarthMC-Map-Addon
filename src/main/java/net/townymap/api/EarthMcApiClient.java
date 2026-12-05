@@ -168,7 +168,6 @@ public class EarthMcApiClient {
     private static final DateTimeFormatter DATE_FMT =
             DateTimeFormatter.ofPattern("MMM d yyyy");
 
-    private final HttpClient http;
     private final ExecutorService executor;
     // Caps concurrent /players activity-batch POSTs. The API 429s past ~4 simultaneous requests, so we
     // fire a big entity's 100-id batches in parallel but throttled to this many at once (the safe max).
@@ -191,10 +190,6 @@ public class EarthMcApiClient {
 
     public EarthMcApiClient() {
         this.executor = Executors.newVirtualThreadPerTaskExecutor();
-        this.http = HttpClient.newBuilder()
-                .connectTimeout(java.time.Duration.ofSeconds(10))
-                .executor(executor)
-                .build();
     }
 
     /**
@@ -1245,7 +1240,7 @@ public class EarthMcApiClient {
                     .header("Accept-Encoding", "gzip")
                     .POST(HttpRequest.BodyPublishers.ofString(body));
             if (earthMc) builder.header("Authorization", "Bearer " + apiKey);
-            HttpResponse<byte[]> resp = http.send(builder.build(), HttpResponse.BodyHandlers.ofByteArray());
+            HttpResponse<byte[]> resp = net.townymap.util.HttpStack.client().send(builder.build(), HttpResponse.BodyHandlers.ofByteArray());
             if (resp.statusCode() == 200) return decodeBody(resp);
             if (earthMc && (resp.statusCode() == 401 || resp.statusCode() == 403)) {
                 noteKeyRefused(resp.statusCode());
@@ -1281,7 +1276,7 @@ public class EarthMcApiClient {
                     .header("Accept-Encoding", "gzip")
                     .GET();
             if (earthMc) builder.header("Authorization", "Bearer " + apiKey);
-            HttpResponse<byte[]> resp = http.send(builder.build(), HttpResponse.BodyHandlers.ofByteArray());
+            HttpResponse<byte[]> resp = net.townymap.util.HttpStack.client().send(builder.build(), HttpResponse.BodyHandlers.ofByteArray());
             if (resp.statusCode() == 200) return decodeBody(resp);
             if (earthMc && (resp.statusCode() == 401 || resp.statusCode() == 403)) {
                 noteKeyRefused(resp.statusCode());

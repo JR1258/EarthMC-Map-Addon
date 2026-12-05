@@ -44,15 +44,10 @@ public final class AllianceClient {
                            Set<String> nationsLower, List<String> nations,
                            int outlineRgb, int fillRgb) {}
 
-    private final HttpClient http = HttpClient.newBuilder()
-            .connectTimeout(Duration.ofSeconds(15))
-            .followRedirects(HttpClient.Redirect.NORMAL)
-            .build();
-
     /** Fetches and parses every alliance. Blocking — call off the render thread. Empty list on any failure. */
     public List<Alliance> fetch() {
         try {
-            HttpResponse<byte[]> listResp = http.send(
+            HttpResponse<byte[]> listResp = net.townymap.util.HttpStack.client().send(
                     HttpRequest.newBuilder(URI.create(BASE + "/alliances"))
                             .timeout(Duration.ofSeconds(20))
                             .header("User-Agent", UA)
@@ -94,7 +89,7 @@ public final class AllianceClient {
         try {
             JsonObject body = new JsonObject();
             body.addProperty("name", name);
-            HttpResponse<byte[]> resp = http.send(
+            HttpResponse<byte[]> resp = net.townymap.util.HttpStack.client().send(
                     HttpRequest.newBuilder(URI.create(BASE + "/alliances"))
                             .timeout(Duration.ofSeconds(15))
                             .header("User-Agent", UA)

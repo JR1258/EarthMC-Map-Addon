@@ -73,11 +73,6 @@ public final class ArchiveClient {
 
     // ALWAYS (not NORMAL): Wayback redirects the partial-date URL to the exact snapshot and can downgrade
     // HTTPS→HTTP on the way, which NORMAL refuses to follow — leaving the fetch stuck on the 302.
-    private final HttpClient http = HttpClient.newBuilder()
-            .connectTimeout(Duration.ofSeconds(15))
-            .followRedirects(HttpClient.Redirect.ALWAYS)
-            .build();
-
     /**
      * Fetches the archived town claims nearest {@code yyyymmdd}. Blocking — call off the render thread.
      * Returns null if nothing could be fetched or parsed.
@@ -101,7 +96,7 @@ public final class ArchiveClient {
                     .header("User-Agent", UA)
                     .header("Accept-Encoding", "gzip")
                     .GET().build();
-            HttpResponse<byte[]> resp = http.send(req, HttpResponse.BodyHandlers.ofByteArray());
+            HttpResponse<byte[]> resp = net.townymap.util.HttpStack.client().send(req, HttpResponse.BodyHandlers.ofByteArray());
             if (resp.statusCode() / 100 != 2) {
                 LOGGER.warn("[TownyMap] Archive GET {} → HTTP {}", url, resp.statusCode());
                 return null;

@@ -912,12 +912,34 @@ public class SquaremapApiClient {
                 return decodeBody(resp);
             }
             LOGGER.warn("[TownyMap] HTTP {} from {}", resp.statusCode(), url);
-            if (onFailure != null) onFailure.accept("HTTP " + resp.statusCode());
+            if (onFailure != null) onFailure.accept(statusReason(resp));
         } catch (Exception e) {
             LOGGER.warn("[TownyMap] Request failed for {}: {}", url, e.getMessage());
             if (onFailure != null) onFailure.accept(describe(e));
         }
         return null;
+    }
+
+    /**
+     * Names a Cloudflare block as one, because it is the one failure here that is nobody's bug.
+     *
+     * <p>The map sits behind Cloudflare, so a player whose address it has decided to challenge gets
+     * a refusal on every request to that host -- markers, tiles, all of it -- which presents as the
+     * addon being broken and survives reinstalling it, since the addon was never the problem. Left
+     * as a bare "HTTP 403" that costs somebody an afternoon. Named, it is answerable in a sentence.
+     *
+     * <p>Only the statuses Cloudflare actually refuses with, so an ordinary 404 from a mistyped
+     * world still reads as a 404.
+     */
+    private static String statusReason(HttpResponse<byte[]> resp) {
+        int code = resp.statusCode();
+        boolean cloudflare = resp.headers().firstValue("server")
+                .map(v -> v.toLowerCase(java.util.Locale.ROOT).contains("cloudflare"))
+                .orElse(false);
+        if (cloudflare && (code == 403 || code == 429 || code == 503)) {
+            return "blocked by Cloudflare (HTTP " + code + ")";
+        }
+        return "HTTP " + code;
     }
 
     /**

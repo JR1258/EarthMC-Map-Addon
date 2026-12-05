@@ -78,6 +78,13 @@ public final class HttpStack {
     private static HttpClient build(Family f) {
         HttpClient.Builder b = HttpClient.newBuilder()
                 .connectTimeout(CONNECT_TIMEOUT)
+                // A client built without this has no proxy selector at all -- Optional.empty -- so
+                // it ignores https.proxyHost and every other proxy setting the launcher or the user
+                // passed in. On a network that requires a proxy that is indistinguishable from the
+                // addon being broken: the browser goes through the proxy and works, every request
+                // from here goes direct and times out. Honouring the standard selector costs
+                // nothing when none is configured, where it simply reports DIRECT.
+                .proxy(java.net.ProxySelector.getDefault())
                 // NORMAL, because two of the callers folded into this needed redirects followed and
                 // one of them asked for ALWAYS. ALWAYS also follows https down to http, which is a
                 // downgrade none of them actually wants and which this is not the place to grant.

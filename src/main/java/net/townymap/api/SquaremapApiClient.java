@@ -192,7 +192,18 @@ public class SquaremapApiClient {
      * nobody wanted, and reading the header means that if EarthMC ever raises it to shed load we slow
      * down on our own instead of waiting for a mod update.
      */
+    /**
+     * Records how long a document may be reused, from responses that actually are that document.
+     *
+     * <p>Errors are skipped, and the reason is sharp. This value becomes a floor on how often the
+     * resource is fetched, and an error page is entitled to its own caching rules -- a Cloudflare
+     * block or a rate-limit page carrying max-age=86400 would have pinned the claims poll to once a
+     * day for the rest of the session. The failure would then outlive whatever caused it, with the
+     * addon quietly declining to retry for hours and nothing on screen to say why.
+     */
     private void noteCachePolicy(String url, HttpResponse<byte[]> resp) {
+        int code = resp.statusCode();
+        if (code != 200 && code != 304) return;
         String cc = resp.headers().firstValue("Cache-Control").orElse(null);
         if (cc == null) return;
         String lower = cc.toLowerCase(java.util.Locale.ROOT);

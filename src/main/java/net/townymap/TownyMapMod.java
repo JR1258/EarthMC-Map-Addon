@@ -783,7 +783,8 @@ public class TownyMapMod implements ClientModInitializer {
 
     // ── Meganation / Alliance map layers ─────────────────────────────────────
     // Modes 4 (Meganations) and 5 (Alliances) recolour each town by the alliance its nation belongs to,
-    // using data from emcstats.bot.nu. Unlike the single-colour highlight modes (1–3), every alliance has
+    // using data from breakthebot.sparked.network -- the only registry that gives each bloc a colour,
+    // which is the whole point here. Unlike the single-colour highlight modes (1–3), every alliance has
     // its own colour, so the recolour is applied to the town SOURCE and flows through the whole tile bake.
     private static final net.townymap.api.AllianceClient allianceClient = new net.townymap.api.AllianceClient();
     private static volatile boolean allianceLoading = false;

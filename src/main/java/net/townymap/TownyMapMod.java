@@ -1260,7 +1260,7 @@ public class TownyMapMod implements ClientModInitializer {
                                                  double scale, int screenW, int screenH) {
         if (!isActiveOnCurrentServer()) return;
         if (renderer != null) {
-            boolean moving = updateWorldMapMovement(cameraX, cameraZ, scale);
+            boolean moving = updateWorldMapMovement(cameraX, cameraZ, scale, screenW);
             renderer.renderSquaremapBackground(ctx, cameraX, cameraZ, scale, screenW, screenH, moving);
         }
     }
@@ -1287,6 +1287,14 @@ public class TownyMapMod implements ClientModInitializer {
             lastSearchMapInstance = mapInstance;
             armedMapDismiss = false;
             TownSearchOverlay.reset();
+            // And a fresh motion baseline. The tracker below is static, so without this the first frame
+            // of every open compares the camera against wherever it was left in a PREVIOUS session and
+            // calls the difference a pan -- which throttles the imagery layer to 2 tile requests a frame
+            // for 175 ms at exactly the moment the map has a whole screen to fill. There was no pan: the
+            // map was shut.
+            lastWorldMapCameraX = Double.NaN;
+            lastWorldMapCameraZ = Double.NaN;
+            worldMapMovingUntilMs = 0L;
             // Deliberately does NOT request a dimension sync. Switching makes Xaero rebuild the map,
             // which hands us a fresh GuiMap instance, which looked like the user reopening the map --
             // so we asked for another switch, and it never settled. tickWorldMapOpenState covers the
@@ -1443,7 +1451,17 @@ public class TownyMapMod implements ClientModInitializer {
         return isActiveOnCurrentServer() && config != null;
     }
 
-    private static boolean updateWorldMapMovement(double cameraX, double cameraZ, double scale) {
+    /**
+     * Whether the map is being dragged or zoomed right now, which the imagery layer renders cheaply.
+     *
+     * <p>A jump of more than one screen width in a single frame is a teleport, not a drag -- a search
+     * result being centred, a world switch, the map opening somewhere else -- and it must not arm the
+     * cheap path. It used to: the destination then had its tile budget cut from 28 requests a frame to
+     * 2 for the next 175 ms, which is exactly the moment a screenful of new imagery is needed, so the
+     * place you jumped to filled in more slowly than the one you dragged to.
+     */
+    private static boolean updateWorldMapMovement(double cameraX, double cameraZ, double scale,
+                                                  int screenW) {
         long now = System.currentTimeMillis();
         if (Double.isNaN(lastWorldMapCameraX)) {
             lastWorldMapCameraX = cameraX;
@@ -1454,6 +1472,14 @@ public class TownyMapMod implements ClientModInitializer {
 
         double movedBlocks = Math.hypot(cameraX - lastWorldMapCameraX, cameraZ - lastWorldMapCameraZ);
         double scaleDelta = Math.abs(scale - lastWorldMapScale) / Math.max(0.000001, Math.abs(lastWorldMapScale));
+        double screenBlocks = scale > 0.0 ? screenW / scale : 0.0;
+        if (screenBlocks > 0.0 && movedBlocks > screenBlocks) {
+            lastWorldMapCameraX = cameraX;
+            lastWorldMapCameraZ = cameraZ;
+            lastWorldMapScale = scale;
+            worldMapMovingUntilMs = 0L;
+            return false;
+        }
         if (movedBlocks > 0.75 || scaleDelta > 0.003) {
             worldMapMovingUntilMs = now + 175L;
         }

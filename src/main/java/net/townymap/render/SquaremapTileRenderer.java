@@ -103,10 +103,62 @@ final class SquaremapTileRenderer {
     private final LinkedHashMap<TileKey, Identifier> textures =
             new LinkedHashMap<>(64, 0.75f, true);
     private final Map<TileKey, Long> textureLoadedAt = new ConcurrentHashMap<>();
-    private double lastCameraX = Double.NaN;
-    private double lastCameraZ = Double.NaN;
-    private double panDirectionX = 0.0;
-    private double panDirectionZ = 0.0;
+    /**
+     * Where the camera was last frame, and which way it is being dragged, for ONE surface.
+     *
+     * <p>There is one of these per surface and not one in total. The minimap's camera is the player and
+     * the world map's is wherever the reader is looking, so a single tracker read the gap between the
+     * two as a drag every time the map opened or closed -- a unit-length direction pointing at nothing,
+     * which then aimed the lead-ahead prefetch at tiles nobody would ever see for a third of a second.
+     */
+    private static final class PanTracker {
+        double lastX = Double.NaN;
+        double lastZ = Double.NaN;
+        double dirX = 0.0;
+        double dirZ = 0.0;
+    }
+
+    private final PanTracker worldMapPan = new PanTracker();
+    private final PanTracker minimapPan = new PanTracker();
+
+    /**
+     * The tile rectangle the world map drew last, held against eviction while the map is shut.
+     *
+     * <p>Both surfaces share one texture cache, evicted least-recently-used. The minimap runs the whole
+     * time the world map is closed, so the world map's imagery is always the oldest thing in there and
+     * is the first to go -- and with "Open Map At: Last Location" that is precisely the set the next
+     * open needs, so every open refetched a screenful over the network. Opening at the player never
+     * showed this, because the minimap had been keeping those same tiles warm all along.
+     *
+     * <p>Bounded, and only ever a preference: {@link #evictOldTextures} falls back to plain LRU when
+     * nothing outside the rectangle is left, so this can delay an eviction but never prevent one.
+     */
+    private static final int MAX_PROTECTED_WORLD_MAP_TILES = 384;
+    private volatile String wmWorld = null;
+    private volatile int wmZoom = -1;
+    private volatile int wmMinTx, wmMaxTx, wmMinTy, wmMaxTy;
+
+    private void noteWorldMapViewport(String world, int zoom,
+                                      int minTx, int maxTx, int minTy, int maxTy) {
+        long tiles = (long) (maxTx - minTx + 1) * (maxTy - minTy + 1);
+        if (tiles <= 0 || tiles > MAX_PROTECTED_WORLD_MAP_TILES) {
+            // A continental zoom-out covers more tiles than the reserve is worth. Those levels are
+            // cheap and mostly pinned as overview tiles anyway, so protect nothing rather than crowd
+            // the minimap out of the cache.
+            wmZoom = -1;
+            return;
+        }
+        wmWorld = world;
+        wmMinTx = minTx; wmMaxTx = maxTx;
+        wmMinTy = minTy; wmMaxTy = maxTy;
+        wmZoom = zoom;
+    }
+
+    private boolean isProtectedWorldMapTile(TileKey key) {
+        if (wmZoom < 0 || key.zoom() != wmZoom) return false;
+        if (!key.world().equals(wmWorld)) return false;
+        return key.x >= wmMinTx && key.x <= wmMaxTx && key.y >= wmMinTy && key.y <= wmMaxTy;
+    }
 
     SquaremapTileRenderer(TownyMapConfig config) {
         this.config = config;
@@ -165,7 +217,9 @@ final class SquaremapTileRenderer {
             if (worldMapBlankSinceMs == 0) worldMapBlankSinceMs = nowMs;
         }
         int zoom = chooseTileZoom(blockScale);
-        PanDirection panDirection = updatePanDirection(cameraX, cameraZ);
+        PanDirection panDirection = updatePanDirection(
+                policy == NetworkPolicy.MINIMAP ? minimapPan : worldMapPan,
+                cameraX, cameraZ, worldRight - worldLeft);
         processCompletedTiles(moving, zoom, worldLeft, worldRight, worldTop, worldBottom);
         if (zoom > 0 && circleClip == null) {
             renderLayer(ctx, cameraX, cameraZ, blockScale, sw, sh,
@@ -183,34 +237,51 @@ final class SquaremapTileRenderer {
         }
     }
 
-    private PanDirection updatePanDirection(double cameraX, double cameraZ) {
-        if (Double.isNaN(lastCameraX) || Double.isNaN(lastCameraZ)) {
-            lastCameraX = cameraX;
-            lastCameraZ = cameraZ;
+    /**
+     * Which way this surface is being dragged, as a unit vector that decays when it stops.
+     *
+     * <p>A jump of more than one viewport in a single frame is a teleport, not a drag -- the map opening
+     * somewhere else, a search result being centred, a world switch -- and a teleport has no direction
+     * worth extrapolating. One such frame used to be enough to set the vector to full length (the
+     * blend is renormalised), after which it decayed at 0.92 a frame, so roughly twenty frames of the
+     * lead-ahead prefetch spent its 14 requests a frame a viewport and a half past the edge of the
+     * screen while the screen itself was still empty. Zeroed instead, which falls back to prefetching
+     * the adjacent zooms of what is actually in front of the reader.
+     */
+    private PanDirection updatePanDirection(PanTracker pan, double cameraX, double cameraZ,
+                                            double viewportWidth) {
+        if (Double.isNaN(pan.lastX) || Double.isNaN(pan.lastZ)) {
+            pan.lastX = cameraX;
+            pan.lastZ = cameraZ;
             return new PanDirection(0.0, 0.0);
         }
 
-        double dx = cameraX - lastCameraX;
-        double dz = cameraZ - lastCameraZ;
-        lastCameraX = cameraX;
-        lastCameraZ = cameraZ;
+        double dx = cameraX - pan.lastX;
+        double dz = cameraZ - pan.lastZ;
+        pan.lastX = cameraX;
+        pan.lastZ = cameraZ;
 
         double distance = Math.hypot(dx, dz);
+        if (viewportWidth > 0.0 && distance > viewportWidth) {
+            pan.dirX = 0.0;
+            pan.dirZ = 0.0;
+            return new PanDirection(0.0, 0.0);
+        }
         if (distance > 0.25) {
             double normalizedX = dx / distance;
             double normalizedZ = dz / distance;
-            panDirectionX = panDirectionX * 0.65 + normalizedX * 0.35;
-            panDirectionZ = panDirectionZ * 0.65 + normalizedZ * 0.35;
-            double smoothedLength = Math.hypot(panDirectionX, panDirectionZ);
+            pan.dirX = pan.dirX * 0.65 + normalizedX * 0.35;
+            pan.dirZ = pan.dirZ * 0.65 + normalizedZ * 0.35;
+            double smoothedLength = Math.hypot(pan.dirX, pan.dirZ);
             if (smoothedLength > 0.0001) {
-                panDirectionX /= smoothedLength;
-                panDirectionZ /= smoothedLength;
+                pan.dirX /= smoothedLength;
+                pan.dirZ /= smoothedLength;
             }
         } else {
-            panDirectionX *= 0.92;
-            panDirectionZ *= 0.92;
+            pan.dirX *= 0.92;
+            pan.dirZ *= 0.92;
         }
-        return new PanDirection(panDirectionX, panDirectionZ);
+        return new PanDirection(pan.dirX, pan.dirZ);
     }
 
     private void renderLayer(GuiGraphicsExtractor ctx, double cameraX, double cameraZ, double blockScale, int sw, int sh,
@@ -224,6 +295,10 @@ final class SquaremapTileRenderer {
         int maxTileX = floorToTile(worldRight, tileWorldSize);
         int minTileY = floorToTile(worldTop, tileWorldSize);
         int maxTileY = floorToTile(worldBottom, tileWorldSize);
+
+        if (policy == NetworkPolicy.WORLD_MAP && !fallbackLayer) {
+            noteWorldMapViewport(passWorld, zoom, minTileX, maxTileX, minTileY, maxTileY);
+        }
 
         int requested = 0;
         int requestBudget = requestBudget(policy, moving, fallbackLayer);
@@ -714,7 +789,17 @@ final class SquaremapTileRenderer {
             for (Map.Entry<TileKey, Identifier> e : textures.entrySet()) {
                 if (e.getKey().zoom() <= OVERVIEW_PIN_ZOOM) continue;
                 if (sparing && spared.equals(e.getKey().world())) continue;
+                if (isProtectedWorldMapTile(e.getKey())) continue;
                 victim = e; break;
+            }
+            if (victim == null) {
+                // Nothing but the world map's last viewport left outside the reserve -- it is a
+                // preference, not a pin, so drop from it rather than let the cache grow unbounded.
+                for (Map.Entry<TileKey, Identifier> e : textures.entrySet()) {
+                    if (e.getKey().zoom() <= OVERVIEW_PIN_ZOOM) continue;
+                    if (sparing && spared.equals(e.getKey().world())) continue;
+                    victim = e; break;
+                }
             }
             if (victim == null && sparing) {
                 // Nothing outside the reserve left to drop -- fall back to plain LRU rather than spin.

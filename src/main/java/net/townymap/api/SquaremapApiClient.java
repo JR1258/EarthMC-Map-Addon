@@ -13,6 +13,7 @@ import net.townymap.TownyMapConfig;
 import net.townymap.model.PlayerHistoryEntry;
 import net.townymap.model.PlayerMarker;
 import net.townymap.model.TownData;
+import net.townymap.util.ClaimColorSeparator;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -282,6 +283,39 @@ public class SquaremapApiClient {
     /** Last parsed markers per world, kept so the identity maps can be rebuilt from every world held. */
     private volatile Map<String, ParsedMarkers> markersByWorld = Map.of();
 
+    /**
+     * Separates confusable neighbouring claim colours, if the setting is on.
+     *
+     * <p>Applied here, at the one point the parsed map becomes the published town list, so every reader
+     * -- world map, minimap, baked outline tiles, hover, the chunk counter's own colour check -- sees
+     * one set of colours and cannot disagree with another about what a town looks like.
+     */
+    private List<TownData> separateClaimColors(List<TownData> parsed) {
+        return config != null && config.separateClaimColors
+                ? ClaimColorSeparator.separate(parsed)
+                : parsed;
+    }
+
+    /**
+     * Re-runs the colour separation over every world already held, with no refetch.
+     *
+     * <p>The parsed markers are kept per world anyway, so toggling the setting can rebuild the published
+     * lists from them directly instead of waiting on the network and leaving the map disagreeing with
+     * the checkbox in the meantime.
+     */
+    public void reapplyClaimColors() {
+        Map<String, ParsedMarkers> held = markersByWorld;
+        if (held.isEmpty()) return;
+        Map<String, List<TownData>> next = new HashMap<>(townsByWorld);
+        for (Map.Entry<String, ParsedMarkers> entry : held.entrySet()) {
+            List<TownData> current = townsByWorld.getOrDefault(entry.getKey(), List.of());
+            next.put(entry.getKey(),
+                    reuseUnchangedTowns(current, separateClaimColors(entry.getValue().towns())));
+        }
+        townsByWorld = Map.copyOf(next);
+        for (String world : held.keySet()) applyGeometryOverrides(world);
+    }
+
     /** Towns of the world the map is showing. Archive snapshots override, and are Terra Nostra only. */
     public List<TownData> getTowns() { return getTowns(TownyMapMod.activeWorldKey()); }
 
@@ -374,7 +408,9 @@ public class SquaremapApiClient {
     /** True if the most recent claims fetch failed; cleared by the next one that succeeds. */
     public boolean isClaimsFetchFailing()       { return markerFetchFailing; }
     public String claimsFailure()               { return markerFailure; }
-    public void setArchiveTowns(List<TownData> t) { archiveTowns = t == null ? null : List.copyOf(t); }
+    public void setArchiveTowns(List<TownData> t) {
+        archiveTowns = t == null ? null : List.copyOf(separateClaimColors(t));
+    }
     public void clearArchive()                  { archiveTowns = null; lastMarkerFetchMs = 0; }
     /** Resident count parsed from the squaremap popup, or -1 if that town's popup had none. */
     public int getTownResidents(String townKey) {
@@ -681,7 +717,7 @@ public class SquaremapApiClient {
         }
         ParsedMarkers parsed = parseMarkers(json);
         List<TownData> current = townsByWorld.getOrDefault(world, List.of());
-        List<TownData> updated = reuseUnchangedTowns(current, parsed.towns());
+        List<TownData> updated = reuseUnchangedTowns(current, separateClaimColors(parsed.towns()));
         if (updated != current) {
             Map<String, List<TownData>> next = new HashMap<>(townsByWorld);
             next.put(world, updated);

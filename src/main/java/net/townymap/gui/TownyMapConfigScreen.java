@@ -340,17 +340,6 @@ public class TownyMapConfigScreen extends Screen {
         option("Far Zoom Town Dots", onOff(cfg.farZoomTownDots, v -> cfg.farZoomTownDots = v),
                 () -> cfg.farZoomTownDots == DEFAULTS.farZoomTownDots,
                 () -> cfg.farZoomTownDots = DEFAULTS.farZoomTownDots);
-        // ON = a claim whose colour would read as its neighbour's is nudged off it; OFF = the server's
-        // colours exactly as sent.
-        option("Separate Claim Colors", onOff(cfg.separateClaimColors, v -> {
-                    cfg.separateClaimColors = v;
-                    TownyMapMod.reapplyClaimColors();
-                }),
-                () -> cfg.separateClaimColors == DEFAULTS.separateClaimColors,
-                () -> {
-                    cfg.separateClaimColors = DEFAULTS.separateClaimColors;
-                    TownyMapMod.reapplyClaimColors();
-                });
         option("Wilderness Town Info", onOff(cfg.wildernessTownInfo, v -> cfg.wildernessTownInfo = v),
                 () -> cfg.wildernessTownInfo == DEFAULTS.wildernessTownInfo,
                 () -> cfg.wildernessTownInfo = DEFAULTS.wildernessTownInfo);

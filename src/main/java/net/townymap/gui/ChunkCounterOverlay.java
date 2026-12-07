@@ -11,6 +11,7 @@ import net.townymap.util.ColorContrast;
 
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -266,10 +267,15 @@ public final class ChunkCounterOverlay {
     /** What squaremap's own claim fill lands at, the layer the counter is laid over. */
     private static final int CLAIM_FILL_ALPHA = 64;
 
-    /** How far the counted ground must read from the same ground uncounted. Reachable against every
-     *  claim colour on EarthMC at {@link #ACTIVE_FILL_ALPHA}, and about where a wash stops being a
-     *  trick of the light; roughly a fifth of combinations need a recolour to get there. */
-    private static final double MIN_STANDOUT = 0.10;
+    /**
+     * How close to the best available colour a group has to be before it is allowed to keep the one it
+     * is named for.
+     *
+     * <p>Deliberately tight. The point of this pass is that the counter adapts to the ground it is on,
+     * so "good enough" is not the bar -- a group keeps its palette colour only when that colour is, in
+     * this spot, as readable as anything else would be. Anywhere else it moves.
+     */
+    private static final double ACCEPT_MARGIN = 0.01;
     /** How far apart two groups' colours stay. Judged on the neat colours, not the washed ones, because
      *  what tells groups apart is the near-opaque OUTLINE and the letter on the label -- the fill only
      *  has to say "counted", and asking seven fills to also differ from each other at this opacity is
@@ -324,67 +330,74 @@ public final class ChunkCounterOverlay {
 
     private static void recolorGroups(TownyMapConfig config, List<TownData> towns) {
         int count = visibleGroupCount(config);
-        int[][] claims = new int[count][];
         int[] chosen = new int[count];
-        boolean[] settled = new boolean[count];
-        for (int i = 0; i < count; i++) claims[i] = nearbyClaimColors(GROUPS.get(i), towns);
-
-        // Pass 1: every group that already reads against the ground it is on, and against the groups
-        // around it, keeps the colour it is named for -- and is settled FIRST, so a group that does have
-        // to move cannot take that colour out from under it. Without this ordering one bad combination
-        // cascades: B moves into orange, F moves out of orange, G moves out of F's new colour, and a
-        // single nation has recoloured three groups that were perfectly readable.
         for (int i = 0; i < count; i++) {
-            if (works(GROUPS.get(i).defaultRgb, claims[i], NO_COLORS)) {
-                chosen[i] = GROUPS.get(i).defaultRgb;
-                settled[i] = true;
-            }
-        }
-
-        // Pass 2: whatever is left has to move, around the colours already fixed. Candidates arrive
-        // nearest-first, so the first one that works is the least a group has to give up -- usually a
-        // turn of hue or a step of lightness, not a different colour entirely.
-        for (int i = 0; i < count; i++) {
-            if (settled[i]) continue;
             SelectionState state = GROUPS.get(i);
-            int[] others = settledColors(chosen, settled, count);
-            int pick = -1;
-            for (int candidate : ColorContrast.nearbyColors(state.defaultRgb)) {
-                if (works(candidate, claims[i], others)) {
-                    pick = candidate;
-                    break;
-                }
-            }
-            if (pick < 0) {
-                // Nothing clears both. The answer is still the best compromise rather than a
-                // free-for-all, and a group only abandons the colour it is named for for a real gain.
-                double bestScore = score(state.defaultRgb, claims[i], others);
-                pick = state.defaultRgb;
-                for (int candidate : ColorContrast.nearbyColors(state.defaultRgb)) {
-                    double candidateScore = score(candidate, claims[i], others);
-                    if (candidateScore > bestScore + MOVE_MARGIN) {
-                        bestScore = candidateScore;
-                        pick = candidate;
-                    }
-                }
-            }
-            chosen[i] = pick;
-            settled[i] = true;
+            int[] claims = nearbyClaimColors(state, towns);
+            chosen[i] = bestColor(state.defaultRgb, claims, Arrays.copyOf(chosen, i));
         }
-
         for (int i = 0; i < count; i++) GROUPS.get(i).rgb = chosen[i];
         // Slots past the visible count are never drawn. Keep them on their palette colour so adding a
         // group starts from the familiar one rather than from whatever it last had to settle for.
         for (int i = count; i < MAX_GROUPS; i++) GROUPS.get(i).rgb = GROUPS.get(i).defaultRgb;
     }
 
-    /** How much better a colour has to be before a group gives up the one it is named for. */
-    private static final double MOVE_MARGIN = 0.05;
+    /**
+     * The most readable colour this group can have on the ground it is sitting on.
+     *
+     * <p>Two sweeps of the same nearest-first candidate list. The first asks how good it is possible to
+     * be here; the second takes the colour closest to the one the group is named for that gets within
+     * {@link #ACCEPT_MARGIN} of it. So the group ends up near-optimally visible, and among the colours
+     * that are, it keeps as much of its own identity as it can -- a purple group on a green nation
+     * stays some kind of purple if purple works there, and stops being purple if it does not.
+     *
+     * <p>Maximising rather than clearing a threshold is the whole design. A threshold answers "is this
+     * bad enough to fix", which left a group sitting on a merely-tolerable colour whenever the ground
+     * happened to be no worse than tolerable; this answers "what is the best available here", which is
+     * what makes the counter visibly adapt as it moves across the map.
+     */
+    private static int bestColor(int defaultRgb, int[] claims, int[] others) {
+        int[] candidates = ColorContrast.nearbyColors(defaultRgb);
+        // Scored once and kept. Both sweeps below want the same numbers, and standOut is the expensive
+        // part of this pass -- one composite and one OkLab conversion per claim colour and backdrop.
+        double[] scores = new double[candidates.length];
+        double best = -1.0;
+        for (int i = 0; i < candidates.length; i++) {
+            scores[i] = standOut(candidates[i], claims);
+            if (allowed(candidates[i], others)) best = Math.max(best, scores[i]);
+        }
+        double keep = standOut(defaultRgb, claims);
+        boolean mayKeep = allowed(defaultRgb, others);
+        if (mayKeep) best = Math.max(best, keep);
 
-    /** Both constraints met: visible on the ground it covers, and apart from the other groups. */
-    private static boolean works(int rgb, int[] claims, int[] others) {
-        return standOut(rgb, claims) >= MIN_STANDOUT
-                && minDistance(rgb, others) >= GROUPS_APART;
+        if (best < 0) {
+            // Every colour is too close to a group already settled. Nothing here is a good answer, so
+            // take the least bad one rather than letting two groups share a colour outright.
+            int pick = defaultRgb;
+            double bestScore = -1.0;
+            for (int i = 0; i < candidates.length; i++) {
+                double score = Math.min(scores[i],
+                        minDistance(candidates[i], others) / GROUPS_APART * MIN_USEFUL_STANDOUT);
+                if (score > bestScore) {
+                    bestScore = score;
+                    pick = candidates[i];
+                }
+            }
+            return pick;
+        }
+        if (mayKeep && keep >= best - ACCEPT_MARGIN) return defaultRgb;
+        for (int i = 0; i < candidates.length; i++) {   // nearest to the palette colour first
+            if (scores[i] >= best - ACCEPT_MARGIN && allowed(candidates[i], others)) return candidates[i];
+        }
+        return defaultRgb;
+    }
+
+    /** Scale used only to weigh "too close to another group" against "invisible on the ground", in the
+     *  corner where neither can be satisfied. */
+    private static final double MIN_USEFUL_STANDOUT = 0.10;
+
+    private static boolean allowed(int rgb, int[] others) {
+        return minDistance(rgb, others) >= GROUPS_APART;
     }
 
     /**
@@ -400,21 +413,6 @@ public final class ChunkCounterOverlay {
                     ColorContrast.standOutOver(rgb, ACTIVE_FILL_ALPHA, claim, CLAIM_FILL_ALPHA));
         }
         return worst;
-    }
-
-    /** The two constraints on one scale, so "which is the better compromise" has an answer. */
-    private static double score(int rgb, int[] claims, int[] others) {
-        return Math.min(standOut(rgb, claims) / MIN_STANDOUT,
-                minDistance(rgb, others) / GROUPS_APART);
-    }
-
-    private static int[] settledColors(int[] chosen, boolean[] settled, int count) {
-        int n = 0;
-        for (int i = 0; i < count; i++) if (settled[i]) n++;
-        int[] out = new int[n];
-        int at = 0;
-        for (int i = 0; i < count; i++) if (settled[i]) out[at++] = chosen[i];
-        return out;
     }
 
     private static double minDistance(int rgb, int[] others) {

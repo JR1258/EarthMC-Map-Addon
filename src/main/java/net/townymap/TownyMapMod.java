@@ -1103,6 +1103,19 @@ public class TownyMapMod implements ClientModInitializer {
         });
     }
 
+    /**
+     * Re-runs the neighbouring-claim colour separation and redraws, after the setting is toggled.
+     *
+     * <p>No refetch: the parsed markers are still held, so this is a recolour of data already in hand.
+     * The outline tiles are keyed on a signature that covers both of a town's colours, so they re-bake
+     * for the towns that moved and only those.
+     */
+    public static void reapplyClaimColors() {
+        if (apiClient == null) return;
+        apiClient.reapplyClaimColors();
+        invalidateTownRenderCaches();
+    }
+
     private static void invalidateTownRenderCaches() {
         if (renderer != null) renderer.invalidateTownCaches();
         TownyMinimapOverlay.invalidateTownCache();

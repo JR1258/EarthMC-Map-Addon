@@ -75,11 +75,6 @@ public final class ClaimColorSeparator {
      *  that reason; this catches whatever is left. */
     private static final int MAX_CELLS_PER_RING = 4096;
 
-    /** Hue turns tried first, in degrees: the smallest change that keeps the colour's own lightness. */
-    private static final int HUE_STEP = 10;
-    /** A near-grey cannot be turned on the hue wheel, so it is given some colour to turn instead. */
-    private static final double CHROMA_FLOOR = 0.07;
-
     /**
      * The same towns, with any colour scheme that was confusable with a neighbour's moved off it.
      *
@@ -245,7 +240,7 @@ public final class ClaimColorSeparator {
             double bestScore = -1.0;
             // Candidates come in order of how far they are from the colour the server chose, so the
             // first one that works is the smallest change that works.
-            for (int candidate : candidates(base[g])) {
+            for (int candidate : ColorContrast.nearbyColors(base[g])) {
                 double hardScore = nearest(candidate, hard, alpha, boosted);
                 if (hardScore >= threshold) {
                     if (clearsHard < 0) clearsHard = candidate;
@@ -311,67 +306,4 @@ public final class ClaimColorSeparator {
         return worst;
     }
 
-    /**
-     * Where a colour could move to, nearest first.
-     *
-     * <p>Turning the hue at the original lightness and chroma comes first, because it is the change that
-     * keeps a colour recognisably itself -- a mid blue becomes a mid teal, not a different brightness of
-     * blue. A near-grey has no hue to turn, so it is offered some chroma to turn instead; white fill is
-     * the case that needs this, since dropping it to grey measures as a change and then composites back
-     * to the same wash. Lightness steps come last, as the thing to try when hue alone cannot escape.
-     */
-    private static int[] candidates(int rgb) {
-        double[] lch = ColorContrast.toLch(rgb);
-        double lightness = lch[0];
-        double chroma = lch[1];
-        double hue = lch[2];
-
-        int[] buffer = new int[256];
-        int n = 0;
-        for (int degrees = HUE_STEP; degrees <= 180; degrees += HUE_STEP) {
-            for (int sign = 1; sign >= -1; sign -= 2) {
-                n = append(buffer, n, ColorContrast.fromLch(lightness, chroma,
-                        hue + Math.toRadians(sign * degrees)));
-            }
-        }
-        for (double lift = CHROMA_FLOOR; lift <= CHROMA_FLOOR * 3 + 1e-9; lift += CHROMA_FLOOR) {
-            if (chroma >= lift * 0.9) continue;
-            for (int degrees = 0; degrees < 360; degrees += 20) {
-                n = append(buffer, n, ColorContrast.fromLch(lightness, lift, Math.toRadians(degrees)));
-            }
-        }
-        for (double step : new double[]{0.10, -0.10, 0.20, -0.20, 0.30, -0.30}) {
-            n = append(buffer, n, ColorContrast.fromLch(lightness + step, chroma, hue));
-            for (int degrees = 0; degrees < 360; degrees += 45) {
-                n = append(buffer, n, ColorContrast.fromLch(lightness + step,
-                        Math.max(chroma, CHROMA_FLOOR), hue + Math.toRadians(degrees)));
-            }
-        }
-
-        int[] unique = new int[n];
-        int kept = 0;
-        for (int i = 0; i < n; i++) {
-            if (buffer[i] == rgb) continue;
-            boolean seen = false;
-            for (int j = 0; j < kept; j++) if (unique[j] == buffer[i]) { seen = true; break; }
-            if (!seen) unique[kept++] = buffer[i];
-        }
-        unique = Arrays.copyOf(unique, kept);
-        // Sorted on the neat colours, not the composited ones: "how far did this town's colour move"
-        // is a question about the colour the server chose, not about one backdrop it happens to sit on.
-        Integer[] boxed = new Integer[kept];
-        for (int i = 0; i < kept; i++) boxed[i] = unique[i];
-        Arrays.sort(boxed, (a, b) -> {
-            int cmp = Double.compare(ColorContrast.distance(a, rgb), ColorContrast.distance(b, rgb));
-            return cmp != 0 ? cmp : Integer.compare(a, b);
-        });
-        for (int i = 0; i < kept; i++) unique[i] = boxed[i];
-        return unique;
-    }
-
-    private static int append(int[] buffer, int n, int value) {
-        if (n >= buffer.length) return n;
-        buffer[n] = value;
-        return n + 1;
-    }
 }

@@ -174,12 +174,6 @@ public class TownyMapConfig {
     /** Town border style. On = smooth squaremap-style outlines (simplified into diagonals, baked into
      *  tiles). Off = the original blocky chunk-aligned outlines drawn directly. */
     public boolean smoothTownOutlines = true;
-    /** Move a claim's colour off a neighbouring claim's when the two would look the same on screen.
-     *  Towns sharing a colour scheme (a nation) always keep matching colours; only the smaller of two
-     *  confusable neighbours gives way, and only as far as it must. Off by default: it fixes 71 borders
-     *  where two nations are genuinely indistinguishable, but it is still the server's own colours being
-     *  overruled on a map people read by colour, so it is opt-in. On = the separated colours. */
-    public boolean separateClaimColors = false;
     public boolean chunkGridEnabled = false;
     public boolean customOverlaysEnabled = false;
     /** Draw the name next to each custom-overlay marker. Off leaves just the dots. */

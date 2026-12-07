@@ -10,9 +10,8 @@ import java.util.Arrays;
  * misfires on the next.
  *
  * <p>The distance a THRESHOLD belongs on is rarely this one, though. An overlay colour is seen
- * composited, not neat, so {@link #screenDistance} and {@link #standOutOver} are what a legibility rule
- * should ask; {@link #distance} answers the narrower question of how far a colour has moved from the
- * one somebody chose.
+ * composited, not neat, so {@link #standOutOver} is what a legibility rule should ask; {@link #distance}
+ * answers the narrower question of how far a colour has moved from the one somebody chose.
  */
 public final class ColorContrast {
 
@@ -74,22 +73,6 @@ public final class ColorContrast {
      * can be, rather than over one assumed grey.
      */
     private static final int[] BACKDROPS = {0x303030, 0x7F7F7F, 0xC0C0C0};
-
-    /**
-     * Perceptual distance between two overlay colours as they appear ON the map at {@code alpha},
-     * taking the backdrop that hides the difference best.
-     *
-     * <p>This, not {@link #distance}, is what a legibility threshold belongs on: one number then means
-     * the same thing for a near-opaque outline as for a wash of fill, instead of being 4x stricter on
-     * whichever of the two happens to be more transparent.
-     */
-    public static double screenDistance(int rgbA, int rgbB, int alpha) {
-        double worst = Double.MAX_VALUE;
-        for (int backdrop : BACKDROPS) {
-            worst = Math.min(worst, distance(over(rgbA, alpha, backdrop), over(rgbB, alpha, backdrop)));
-        }
-        return worst;
-    }
 
     /**
      * How much a wash of {@code rgb} at {@code alpha} changes the ground it is laid over.

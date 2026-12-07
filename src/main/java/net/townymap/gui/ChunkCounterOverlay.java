@@ -5,6 +5,8 @@ import net.minecraft.client.font.TextRenderer;
 import net.minecraft.client.gui.DrawContext;
 import net.townymap.TownyMapConfig;
 import net.townymap.TownyMapMod;
+import net.townymap.model.TownData;
+import net.townymap.util.ColorContrast;
 import org.lwjgl.glfw.GLFW;
 
 import java.util.ArrayDeque;
@@ -208,9 +210,180 @@ public final class ChunkCounterOverlay {
         return GROUP_LABELS[safeIndex];
     }
 
+    /** The colour group {@code index} is actually drawn in, after the anti-blend pass below. */
     public static int groupColor(int index) {
-        int safeIndex = Math.max(0, Math.min(MAX_GROUPS - 1, index));
-        return GROUP_RGB[safeIndex];
+        ensureGroups();
+        return GROUPS.get(Math.max(0, Math.min(MAX_GROUPS - 1, index))).rgb;
+    }
+
+    // ── Anti-blend colours ───────────────────────────────────────────────────
+    // A selection drawn in the same colour as the claims underneath it cannot be read, and on EarthMC
+    // that happens constantly: nations pick saturated colours out of the same part of the wheel this
+    // palette does, so sooner or later you are counting a cyan plan on top of a cyan nation. Each
+    // group's colour is therefore checked against the claims its own chunks sit among, and moved off any
+    // colour it would be confused with.
+    //
+    // Deliberately inert until it is needed. The palette's own closest pair is 0.153 apart and
+    // SAME_COLOR is 0.13, so with no claims nearby nothing moves and the counter looks exactly as it
+    // always has -- and a group drops straight back to its palette colour once the conflict goes away.
+
+    /** How far outside a selection to look for the claims it will be read against. */
+    private static final int NEARBY_CLAIM_MARGIN = 128;   // 8 chunks
+    /** Enough to characterise a crowded region; past this one more nation colour changes no decision. */
+    private static final int MAX_AVOID_COLORS = 48;
+    private static final int WHEEL_STEP_DEGREES = 15;
+    private static final int[] NO_COLORS = new int[0];
+
+    private static long coloredSignature = Long.MIN_VALUE;
+    private static int coloredTownSource;
+
+    /**
+     * Re-picks the group colours when the selection, or the claims under it, have changed.
+     *
+     * <p>Never while the button is down. A colour that moved as you painted would be worse than one
+     * that blends, and mid-drag the selection is not yet the shape you meant.
+     *
+     * <p>Change is detected from a signature rather than an invalidate call at each edit site, because
+     * an invalidate call is a thing to forget: the inputs are the group count and each group's size and
+     * bounds, all of which are O(1) to read off state the draw path has already rebuilt this frame.
+     */
+    private static void maybeRecolorGroups(TownyMapConfig config) {
+        if (config == null) return;
+        if (shapeDragging || lastRightDownKey != Long.MIN_VALUE) return;   // still painting
+        List<TownData> towns = TownyMapMod.currentTowns(selectionWorldKey(config));
+        int source = System.identityHashCode(towns);
+        long signature = colorSignature(config);
+        if (source == coloredTownSource && signature == coloredSignature) return;
+        coloredTownSource = source;
+        coloredSignature = signature;
+        recolorGroups(config, towns);
+    }
+
+    private static String selectionWorldKey(TownyMapConfig config) {
+        String world = config.chunkCounterWorld;
+        return world == null || world.isBlank() ? TownyMapMod.activeWorldKey() : world;
+    }
+
+    private static long colorSignature(TownyMapConfig config) {
+        int count = visibleGroupCount(config);
+        long signature = count;
+        for (int i = 0; i < count; i++) {
+            SelectionState state = GROUPS.get(i);
+            state.ensureBuilt();
+            signature = signature * 1099511628211L ^ state.effective.size();
+            long bounds = state.hasBounds
+                    ? (((long) state.minBlockX * 31 + state.maxBlockX) * 31 + state.minBlockZ) * 31
+                            + state.maxBlockZ
+                    : 0L;
+            signature = signature * 1099511628211L ^ bounds;
+        }
+        return signature;
+    }
+
+    private static void recolorGroups(TownyMapConfig config, List<TownData> towns) {
+        int count = visibleGroupCount(config);
+        int[][] claims = new int[count][];
+        int[] chosen = new int[count];
+        boolean[] settled = new boolean[count];
+
+        // Pass 1: every group whose palette colour does not clash with the claims around it keeps that
+        // colour, and is settled FIRST so a group that does have to move cannot take it out from under
+        // them. Without this ordering one conflicting nation cascades -- B moves into orange, F moves
+        // out of orange, G moves out of F's new colour, and a single cyan nation has recoloured three
+        // groups that were perfectly readable.
+        for (int i = 0; i < count; i++) {
+            claims[i] = nearbyClaimColors(GROUPS.get(i), towns);
+            if (minDistance(GROUPS.get(i).defaultRgb, claims[i]) >= ColorContrast.SAME_COLOR) {
+                chosen[i] = GROUPS.get(i).defaultRgb;
+                settled[i] = true;
+            }
+        }
+
+        // Pass 2: whatever is left has to move. The claims are the hard constraint and the other groups
+        // are the soft one -- a group that cannot clear both clears the claims, because the A/B/C
+        // labels drawn on the map still tell two similar groups apart and the terrain does not.
+        for (int i = 0; i < count; i++) {
+            if (settled[i]) continue;
+            SelectionState state = GROUPS.get(i);
+            int[] others = settledColors(chosen, settled, count);
+            // Scored against the claims AND the groups already settled, with no threshold -- in a region
+            // crowded enough that nothing clears, the answer is still the best compromise, not a
+            // free-for-all. Two groups that both have to compromise each see the other's choice here,
+            // which is what stops them landing on the same colour.
+            double keepScore = score(state.defaultRgb, claims[i], others);
+            int best = -1;
+            double bestScore = -1.0;
+            for (int degrees = 0; degrees < 360; degrees += WHEEL_STEP_DEGREES) {
+                int candidate = ColorContrast.wheel(degrees);
+                double candidateScore = score(candidate, claims[i], others);
+                if (candidateScore > bestScore) {
+                    bestScore = candidateScore;
+                    best = candidate;
+                }
+            }
+            // Only move for a real improvement, so a hopeless region keeps the familiar colour rather
+            // than trading it for an equally bad one.
+            chosen[i] = best >= 0 && bestScore > keepScore + MOVE_MARGIN ? best : state.defaultRgb;
+            settled[i] = true;
+        }
+
+        for (int i = 0; i < count; i++) GROUPS.get(i).rgb = chosen[i];
+        // Slots past the visible count are never drawn. Keep them on their palette colour so adding a
+        // group starts from the familiar one rather than from whatever it last had to settle for.
+        for (int i = count; i < MAX_GROUPS; i++) GROUPS.get(i).rgb = GROUPS.get(i).defaultRgb;
+    }
+
+    /** How much better a colour has to be before a group gives up the one it is named for. */
+    private static final double MOVE_MARGIN = 0.02;
+
+    /** How readable a colour would be here: its distance from the nearest claim or neighbouring group. */
+    private static double score(int rgb, int[] claims, int[] others) {
+        return Math.min(minDistance(rgb, claims), minDistance(rgb, others));
+    }
+
+    private static int[] settledColors(int[] chosen, boolean[] settled, int count) {
+        int n = 0;
+        for (int i = 0; i < count; i++) if (settled[i]) n++;
+        int[] out = new int[n];
+        int at = 0;
+        for (int i = 0; i < count; i++) if (settled[i]) out[at++] = chosen[i];
+        return out;
+    }
+
+    private static double minDistance(int rgb, int[] others) {
+        double worst = Double.MAX_VALUE;
+        for (int other : others) worst = Math.min(worst, ColorContrast.distance(rgb, other));
+        return worst;
+    }
+
+    /**
+     * The claim colours a group will be read against: every town whose own box comes within
+     * {@link #NEARBY_CLAIM_MARGIN} of the group's.
+     *
+     * <p>One box for the whole group rather than one per island. A group with two blobs far apart also
+     * pulls in the claims between them, which only makes its colour more conservative -- one cheap AABB
+     * test per town, and never wrong in the direction that matters.
+     */
+    private static int[] nearbyClaimColors(SelectionState state, List<TownData> towns) {
+        if (towns.isEmpty()) return NO_COLORS;
+        state.ensureBuilt();
+        if (!state.hasBounds) return NO_COLORS;
+        double left = state.minBlockX - NEARBY_CLAIM_MARGIN;
+        double right = state.maxBlockX + NEARBY_CLAIM_MARGIN;
+        double top = state.minBlockZ - NEARBY_CLAIM_MARGIN;
+        double bottom = state.maxBlockZ + NEARBY_CLAIM_MARGIN;
+        LinkedHashSet<Integer> colors = new LinkedHashSet<>();
+        for (TownData town : towns) {
+            if (!town.intersectsWorld(left, right, top, bottom)) continue;
+            colors.add(town.fillRgbColor() & 0xFFFFFF);
+            colors.add(town.rgbColor() & 0xFFFFFF);
+            if (colors.size() >= MAX_AVOID_COLORS) break;
+        }
+        if (colors.isEmpty()) return NO_COLORS;
+        int[] out = new int[colors.size()];
+        int i = 0;
+        for (int rgb : colors) out[i++] = rgb;
+        return out;
     }
 
     public static boolean isActiveGroup(TownyMapConfig config, int index) {
@@ -447,12 +620,14 @@ public final class ChunkCounterOverlay {
         if (blockScale <= 0) return;
         TownyMapConfig config = TownyMapMod.getConfig();
         if (!ownsActiveWorld(config)) return;
+        maybeRecolorGroups(config);
+        boolean overSquaremap = config.squaremapOnWorldMap();
         int groupCount = visibleGroupCount(config);
         for (int i = 0; i < groupCount; i++) {
             if (i == normalizedActiveGroup(config)) continue;
-            drawSelection(ctx, GROUPS.get(i), cameraX, cameraZ, blockScale, sw, sh, false);
+            drawSelection(ctx, GROUPS.get(i), cameraX, cameraZ, blockScale, sw, sh, false, overSquaremap);
         }
-        drawSelection(ctx, activeSelection(config), cameraX, cameraZ, blockScale, sw, sh, true);
+        drawSelection(ctx, activeSelection(config), cameraX, cameraZ, blockScale, sw, sh, true, overSquaremap);
         drawOverlapBadges(ctx, cameraX, cameraZ, blockScale, sw, sh);
 
         drawRegionLabels(ctx, cameraX, cameraZ, blockScale, sw, sh, config);
@@ -508,11 +683,13 @@ public final class ChunkCounterOverlay {
         // Minimap-only path: it draws where the player is, so the selection shows there whenever it
         // belongs to that world, whatever the world map happens to be pinned to.
         if (!ownsWorld(config, TownyMapMod.playerWorldResolved())) return;
+        maybeRecolorGroups(config);
+        boolean overSquaremap = config.squaremapOnMinimap();
         int groupCount = visibleGroupCount(config);
         for (int i = 0; i < groupCount; i++) {
             SelectionState state = GROUPS.get(i);
             drawSelectionWorldSpace(ctx, state, i == normalizedActiveGroup(config),
-                    minBlockX, minBlockZ, maxBlockX, maxBlockZ);
+                    minBlockX, minBlockZ, maxBlockX, maxBlockZ, overSquaremap);
         }
     }
 
@@ -598,12 +775,14 @@ public final class ChunkCounterOverlay {
 
     private static void drawSelection(DrawContext ctx, SelectionState selection,
                                       double cameraX, double cameraZ, double blockScale,
-                                      int sw, int sh, boolean active) {
+                                      int sw, int sh, boolean active, boolean overSquaremap) {
         selection.ensureBuilt();
+        // The fill is ~20% alpha, so it is mostly backdrop whatever colour it is; the near-opaque line
+        // is what carries the group's identity, and it is the line that has to survive the backdrop.
         int fill = argb(active ? 0x4A : 0x30, selection.rgb);
-        int border = argb(active ? 0xF0 : 0xA8, selection.rgb);
+        int border = argb(active ? 0xF0 : 0xA8, lineRgb(selection, overSquaremap));
         if (CHUNK_SIZE * blockScale < LOW_ZOOM_CHUNK_PIXELS) {
-            drawLowZoomSelection(ctx, selection, cameraX, cameraZ, blockScale, sw, sh, active);
+            drawLowZoomSelection(ctx, selection, cameraX, cameraZ, blockScale, sw, sh, active, overSquaremap);
             return;
         }
         // Smooth (town-style) outline: trace the selection's outer boundary, simplify it exactly like the
@@ -755,9 +934,9 @@ public final class ChunkCounterOverlay {
 
     private static void drawLowZoomSelection(DrawContext ctx, SelectionState selection,
                                              double cameraX, double cameraZ, double blockScale,
-                                             int sw, int sh, boolean active) {
+                                             int sw, int sh, boolean active, boolean overSquaremap) {
         int fill = argb(active ? 0x58 : 0x38, selection.rgb);
-        int border = argb(active ? 0xF8 : 0xB0, selection.rgb);
+        int border = argb(active ? 0xF8 : 0xB0, lineRgb(selection, overSquaremap));
         for (LowZoomRect rect : selection.lowZoomRects) {
             drawLowZoomRectFill(ctx, rect, cameraX, cameraZ, blockScale, sw, sh, fill);
         }
@@ -840,10 +1019,10 @@ public final class ChunkCounterOverlay {
 
     private static void drawSelectionWorldSpace(DrawContext ctx, SelectionState selection,
                                                 boolean active, int minBlockX, int minBlockZ,
-                                                int maxBlockX, int maxBlockZ) {
+                                                int maxBlockX, int maxBlockZ, boolean overSquaremap) {
         selection.ensureBuilt();
         int fill = argb(active ? 0x42 : 0x2B, selection.rgb);
-        int border = argb(active ? 0xE8 : 0xA0, selection.rgb);
+        int border = argb(active ? 0xE8 : 0xA0, lineRgb(selection, overSquaremap));
         for (long key : selection.effective) {
             int blockX = chunkX(key) * CHUNK_SIZE;
             int blockZ = chunkZ(key) * CHUNK_SIZE;
@@ -944,7 +1123,9 @@ public final class ChunkCounterOverlay {
                 for (int groupIndex = 0; groupIndex < groupCount; groupIndex++) {
                     if (!GROUPS.get(groupIndex).chunks.contains(key)) continue;
                     int x = startX + offset * 4;
-                    ctx.fill(x, centerY - 2, x + 3, centerY + 2, argb(0xF0, GROUP_RGB[groupIndex]));
+                    // The group's effective colour, not its palette one: a pip that disagreed with the
+                    // outline it belongs to would point at the wrong group.
+                    ctx.fill(x, centerY - 2, x + 3, centerY + 2, argb(0xF0, GROUPS.get(groupIndex).rgb));
                     offset++;
                 }
             }
@@ -1193,8 +1374,22 @@ public final class ChunkCounterOverlay {
         return ((alpha & 0xFF) << 24) | (rgb & 0x00FFFFFF);
     }
 
+    /**
+     * The group's colour, pushed to full brightness when it is not drawn over squaremap tiles.
+     *
+     * <p>Those tiles are flat and usually darkened, so the colour reads as picked. Over Xaero's own
+     * imagery it competes with block colours instead, and a mid-tone sinks into the terrain -- the same
+     * problem the town outlines have, solved the same way, so the two layers stay consistent.
+     */
+    private static int lineRgb(SelectionState selection, boolean overSquaremap) {
+        return overSquaremap ? selection.rgb : ColorContrast.atFullBrightness(selection.rgb);
+    }
+
     private static final class SelectionState {
-        private final int rgb;
+        /** The palette colour this group is named for. Returned to whenever nothing conflicts with it. */
+        private final int defaultRgb;
+        /** What is actually drawn -- {@code defaultRgb} unless a nearby claim reads as the same colour. */
+        private int rgb;
         private final Set<Long> chunks = new LinkedHashSet<>();
         /** chunks, or chunks + enclosed interior when Fill is on (see ensureBuilt). */
         private Set<Long> effective = chunks;
@@ -1204,8 +1399,12 @@ public final class ChunkCounterOverlay {
         private List<LowZoomRect> lowZoomRects = List.of();
         private boolean dirty = true;
         private boolean hadChunks;
+        /** Block-space bounds of everything in {@code effective}, for the "what claims are near this" query. */
+        private boolean hasBounds;
+        private int minBlockX, minBlockZ, maxBlockX, maxBlockZ;
 
         private SelectionState(int rgb) {
+            this.defaultRgb = rgb;
             this.rgb = rgb;
         }
 
@@ -1255,6 +1454,28 @@ public final class ChunkCounterOverlay {
         selection.edges = List.copyOf(edges);
         selection.components = buildComponents(selection.effective);
         selection.lowZoomRects = buildLowZoomRects(selection.effective);
+
+        // Union of the components' boxes, which were measured on the way past -- the anti-blend pass
+        // needs somewhere to look for claims and this is the cheapest honest answer to "where is it".
+        selection.hasBounds = false;
+        for (Component component : selection.components) {
+            int left = component.minChunkX() * CHUNK_SIZE;
+            int top = component.minChunkZ() * CHUNK_SIZE;
+            int right = (component.maxChunkX() + 1) * CHUNK_SIZE;
+            int bottom = (component.maxChunkZ() + 1) * CHUNK_SIZE;
+            if (!selection.hasBounds) {
+                selection.hasBounds = true;
+                selection.minBlockX = left;
+                selection.minBlockZ = top;
+                selection.maxBlockX = right;
+                selection.maxBlockZ = bottom;
+                continue;
+            }
+            selection.minBlockX = Math.min(selection.minBlockX, left);
+            selection.minBlockZ = Math.min(selection.minBlockZ, top);
+            selection.maxBlockX = Math.max(selection.maxBlockX, right);
+            selection.maxBlockZ = Math.max(selection.maxBlockZ, bottom);
+        }
     }
 
     private static List<LowZoomRect> buildLowZoomRects(Set<Long> chunks) {

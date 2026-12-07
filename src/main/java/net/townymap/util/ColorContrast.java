@@ -1,26 +1,23 @@
 package net.townymap.util;
 
+import java.util.Arrays;
+
 /**
  * Perceptual colour comparison, for keeping one overlay's colours from reading as another's.
  *
  * <p>Distances are Euclidean in OkLab rather than RGB, because one threshold then means the same
  * thing for a yellow pair as for a blue pair -- in RGB it does not, and a cutoff tuned on one hue
- * misfires on the next. Calibrated against the chunk counter's own palette: its closest pair
- * (yellow/orange) is 0.153 apart and plainly reads as two colours, so {@link #SAME_COLOR} sits just
- * under that.
+ * misfires on the next.
+ *
+ * <p>The distance a THRESHOLD belongs on is rarely this one, though. An overlay colour is seen
+ * composited, not neat, so {@link #screenDistance} and {@link #standOutOver} are what a legibility rule
+ * should ask; {@link #distance} answers the narrower question of how far a colour has moved from the
+ * one somebody chose.
  */
 public final class ColorContrast {
 
     private ColorContrast() {
     }
-
-    /**
-     * Below this distance two fills read as the same colour.
-     *
-     * <p>Deliberately under the counter palette's own closest pair (0.153), so a palette that was
-     * chosen to be distinguishable is never judged indistinguishable by its own rule.
-     */
-    public static final double SAME_COLOR = 0.13;
 
     /** Perceptual distance between two {@code 0xRRGGBB} colours. 0 is identical; sRGB spans ~1.2. */
     public static double distance(int rgbA, int rgbB) {
@@ -94,6 +91,77 @@ public final class ColorContrast {
         return worst;
     }
 
+    /**
+     * How much a wash of {@code rgb} at {@code alpha} changes the ground it is laid over.
+     *
+     * <p>This is the question an overlay fill actually poses: not "what colour is it" but "can I see
+     * that it is there". A translucent wash only shifts the pixel by its own distance from what is
+     * already underneath, scaled by its opacity, so a colour close to the ground it covers is invisible
+     * however vivid it looks on its own.
+     *
+     * <p>{@code under} is the layer between the wash and the terrain -- a claim fill at
+     * {@code underAlpha} -- or {@code underAlpha} 0 for bare ground. As everywhere here, the backdrop
+     * that hides the difference best is the one that decides.
+     */
+    public static double standOutOver(int rgb, int alpha, int under, int underAlpha) {
+        double worst = Double.MAX_VALUE;
+        for (int backdrop : BACKDROPS) {
+            int layer = underAlpha <= 0 ? backdrop : over(under, underAlpha, backdrop);
+            worst = Math.min(worst, distance(over(rgb, alpha, layer), layer));
+        }
+        return worst;
+    }
+
+    /**
+     * Colours to try when one has to move, nearest first.
+     *
+     * <p>Nearest first is the whole point: taking the first candidate that satisfies a constraint is
+     * then the smallest change that satisfies it, so a colour gives up as little of its identity as the
+     * situation demands. Hue turns at the original lightness and chroma come first because they keep a
+     * colour recognisably itself; chroma and lightness follow, since a near-grey has no hue to turn and
+     * a colour boxed in on the wheel may still escape by getting lighter or darker.
+     *
+     * <p>Deliberately a bounded grid rather than a fine sweep. Callers test each candidate against every
+     * claim colour and backdrop in play, so the cost of this list is paid many times over, and the
+     * nearest-first ordering means a finer grid would mostly refine answers that were already good
+     * enough.
+     */
+    public static int[] nearbyColors(int rgb) {
+        double[] lch = toLch(rgb);
+        int[] buffer = new int[320];
+        int n = 0;
+        for (double lightness : new double[]{0, 0.10, -0.10, 0.22, -0.22}) {
+            for (double chroma : new double[]{0, 0.07, 0.14, -0.07}) {
+                for (int degrees = 0; degrees <= 180; degrees += 30) {
+                    for (int sign = 1; sign >= -1; sign -= 2) {
+                        if (n >= buffer.length) break;
+                        buffer[n++] = fromLch(lch[0] + lightness,
+                                Math.max(0.0, Math.min(0.40, lch[1] + chroma)),
+                                lch[2] + Math.toRadians(sign * degrees));
+                        if (degrees == 0 || degrees == 180) break;   // no second sign to try
+                    }
+                }
+            }
+        }
+        int[] unique = new int[n];
+        int kept = 0;
+        for (int i = 0; i < n; i++) {
+            if (buffer[i] == rgb) continue;
+            boolean seen = false;
+            for (int j = 0; j < kept; j++) if (unique[j] == buffer[i]) { seen = true; break; }
+            if (!seen) unique[kept++] = buffer[i];
+        }
+        Integer[] boxed = new Integer[kept];
+        for (int i = 0; i < kept; i++) boxed[i] = unique[i];
+        Arrays.sort(boxed, (a, b) -> {
+            int cmp = Double.compare(distance(a, rgb), distance(b, rgb));
+            return cmp != 0 ? cmp : Integer.compare(a, b);
+        });
+        int[] out = new int[kept];
+        for (int i = 0; i < kept; i++) out[i] = boxed[i];
+        return out;
+    }
+
     /** {@code 0xRRGGBB} for an OkLab triple, clamped back into sRGB. Inverse of {@link #oklab}. */
     public static int fromOklab(double lightness, double a, double b) {
         double l_ = lightness + 0.3963377774 * a + 0.2158037573 * b;
@@ -145,35 +213,5 @@ public final class ColorContrast {
         int peak = Math.max(r, Math.max(g, b));
         if (peak <= 0) return rgb;
         return ((r * 255 / peak) << 16) | ((g * 255 / peak) << 8) | (b * 255 / peak);
-    }
-
-    /**
-     * A hue-wheel colour in the same light, clearly-chromatic family as the counter's palette, so a
-     * group pushed off its default still looks like it belongs to the same set of controls.
-     */
-    public static int wheel(int degrees) {
-        return hsv(degrees, 0.62f, 1.0f);
-    }
-
-    /** HSV to {@code 0xRRGGBB}. Hue in degrees, saturation and value in 0..1. */
-    public static int hsv(int degrees, float saturation, float value) {
-        float h = Math.floorMod(degrees, 360) / 60.0f;
-        int sector = (int) h;
-        float f = h - sector;
-        float p = value * (1 - saturation);
-        float q = value * (1 - saturation * f);
-        float t = value * (1 - saturation * (1 - f));
-        float r;
-        float g;
-        float b;
-        switch (sector % 6) {
-            case 0 -> { r = value; g = t; b = p; }
-            case 1 -> { r = q; g = value; b = p; }
-            case 2 -> { r = p; g = value; b = t; }
-            case 3 -> { r = p; g = q; b = value; }
-            case 4 -> { r = t; g = p; b = value; }
-            default -> { r = value; g = p; b = q; }
-        }
-        return ((int) (r * 255) << 16) | ((int) (g * 255) << 8) | (int) (b * 255);
     }
 }

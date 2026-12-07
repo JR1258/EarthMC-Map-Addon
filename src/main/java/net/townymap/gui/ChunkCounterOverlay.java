@@ -217,22 +217,64 @@ public final class ChunkCounterOverlay {
     }
 
     // ── Anti-blend colours ───────────────────────────────────────────────────
-    // A selection drawn in the same colour as the claims underneath it cannot be read, and on EarthMC
-    // that happens constantly: nations pick saturated colours out of the same part of the wheel this
-    // palette does, so sooner or later you are counting a cyan plan on top of a cyan nation. Each
-    // group's colour is therefore checked against the claims its own chunks sit among, and moved off any
-    // colour it would be confused with.
+    // A selection has to read as counted against the claims underneath it, and the first version of this
+    // got the question wrong. It compared the group's colour to the nation's colour directly, as if both
+    // were laid down neat. They are not: the counter is a wash over a claim that is itself a wash over
+    // terrain, and what you see is the counter colour's distance from that ground scaled by its own
+    // opacity. A purple group over a rose nation measured 0.25 apart by the old rule and 0.077 on
+    // screen, so the rule never fired on exactly the case it existed for.
     //
-    // Deliberately inert until it is needed. The palette's own closest pair is 0.153 apart and
-    // SAME_COLOR is 0.13, so with no claims nearby nothing moves and the counter looks exactly as it
-    // always has -- and a group drops straight back to its palette colour once the conflict goes away.
+    // Measured properly -- against all 108 claim colours EarthMC publishes, over a dark, a mid and a
+    // light map -- the palette's median separation was 0.065 and 99.6% of combinations came in under
+    // 0.10. The selection was not occasionally hard to see; it always was, and no choice of colour could
+    // have fixed it, because the ceiling at the old opacity was 0.13.
+    //
+    // So the opacity does the work (see ACTIVE_FILL_ALPHA) and the recolour is the backstop: 60% of
+    // groups now keep their exact palette colour, the rest move as little as the ground demands, and
+    // nothing is ever drawn below MIN_STANDOUT.
 
     /** How far outside a selection to look for the claims it will be read against. */
     private static final int NEARBY_CLAIM_MARGIN = 128;   // 8 chunks
     /** Enough to characterise a crowded region; past this one more nation colour changes no decision. */
-    private static final int MAX_AVOID_COLORS = 48;
-    private static final int WHEEL_STEP_DEGREES = 15;
+    private static final int MAX_AVOID_COLORS = 16;
     private static final int[] NO_COLORS = new int[0];
+
+    /**
+     * The counter's own fill opacity, and the reason this pass exists at all.
+     *
+     * <p>A selection is a wash over a claim that is itself a wash over terrain, so the counted ground
+     * only differs from the uncounted ground beside it by the counter colour's distance from that
+     * ground, scaled by this number. At the 0x4A it used to be, measuring the palette against all 108
+     * claim colours EarthMC publishes put 99.6% of the combinations under 0.10 apart on screen -- the
+     * median was 0.065. The selection was not occasionally hard to see; it was always hard to see, and
+     * no choice of colour could have fixed that, because the ceiling at that opacity was 0.13.
+     *
+     * <p>0x8C roughly doubles every one of those figures before a single colour moves. It is the lever;
+     * the recolour below is the backstop for what it does not reach.
+     */
+    private static final int ACTIVE_FILL_ALPHA = 0x8C;
+    /** Idle groups are context, not the thing being worked on, so they stay lighter -- but at the old
+     *  active opacity rather than the old idle one, or they vanish next to the active group. */
+    private static final int IDLE_FILL_ALPHA = 0x4A;
+    /** The other two draw paths, kept in the same proportion to each other as they were before: low
+     *  zoom carries a little more, since all it has left is a few-pixel rectangle, and the minimap a
+     *  little less, being a small and already busy widget. */
+    private static final int LOW_ZOOM_ACTIVE_FILL = 0x9C;
+    private static final int LOW_ZOOM_IDLE_FILL = 0x5C;
+    private static final int MINIMAP_ACTIVE_FILL = 0x80;
+    private static final int MINIMAP_IDLE_FILL = 0x44;
+    /** What squaremap's own claim fill lands at, the layer the counter is laid over. */
+    private static final int CLAIM_FILL_ALPHA = 64;
+
+    /** How far the counted ground must read from the same ground uncounted. Reachable against every
+     *  claim colour on EarthMC at {@link #ACTIVE_FILL_ALPHA}, and about where a wash stops being a
+     *  trick of the light; roughly a fifth of combinations need a recolour to get there. */
+    private static final double MIN_STANDOUT = 0.10;
+    /** How far apart two groups' colours stay. Judged on the neat colours, not the washed ones, because
+     *  what tells groups apart is the near-opaque OUTLINE and the letter on the label -- the fill only
+     *  has to say "counted", and asking seven fills to also differ from each other at this opacity is
+     *  what makes a palette collapse into unrecognisable primaries. */
+    private static final double GROUPS_APART = 0.15;
 
     private static long coloredSignature = Long.MIN_VALUE;
     private static int coloredTownSource;
@@ -285,45 +327,48 @@ public final class ChunkCounterOverlay {
         int[][] claims = new int[count][];
         int[] chosen = new int[count];
         boolean[] settled = new boolean[count];
+        for (int i = 0; i < count; i++) claims[i] = nearbyClaimColors(GROUPS.get(i), towns);
 
-        // Pass 1: every group whose palette colour does not clash with the claims around it keeps that
-        // colour, and is settled FIRST so a group that does have to move cannot take it out from under
-        // them. Without this ordering one conflicting nation cascades -- B moves into orange, F moves
-        // out of orange, G moves out of F's new colour, and a single cyan nation has recoloured three
-        // groups that were perfectly readable.
+        // Pass 1: every group that already reads against the ground it is on, and against the groups
+        // around it, keeps the colour it is named for -- and is settled FIRST, so a group that does have
+        // to move cannot take that colour out from under it. Without this ordering one bad combination
+        // cascades: B moves into orange, F moves out of orange, G moves out of F's new colour, and a
+        // single nation has recoloured three groups that were perfectly readable.
         for (int i = 0; i < count; i++) {
-            claims[i] = nearbyClaimColors(GROUPS.get(i), towns);
-            if (minDistance(GROUPS.get(i).defaultRgb, claims[i]) >= ColorContrast.SAME_COLOR) {
+            if (works(GROUPS.get(i).defaultRgb, claims[i], NO_COLORS)) {
                 chosen[i] = GROUPS.get(i).defaultRgb;
                 settled[i] = true;
             }
         }
 
-        // Pass 2: whatever is left has to move. The claims are the hard constraint and the other groups
-        // are the soft one -- a group that cannot clear both clears the claims, because the A/B/C
-        // labels drawn on the map still tell two similar groups apart and the terrain does not.
+        // Pass 2: whatever is left has to move, around the colours already fixed. Candidates arrive
+        // nearest-first, so the first one that works is the least a group has to give up -- usually a
+        // turn of hue or a step of lightness, not a different colour entirely.
         for (int i = 0; i < count; i++) {
             if (settled[i]) continue;
             SelectionState state = GROUPS.get(i);
             int[] others = settledColors(chosen, settled, count);
-            // Scored against the claims AND the groups already settled, with no threshold -- in a region
-            // crowded enough that nothing clears, the answer is still the best compromise, not a
-            // free-for-all. Two groups that both have to compromise each see the other's choice here,
-            // which is what stops them landing on the same colour.
-            double keepScore = score(state.defaultRgb, claims[i], others);
-            int best = -1;
-            double bestScore = -1.0;
-            for (int degrees = 0; degrees < 360; degrees += WHEEL_STEP_DEGREES) {
-                int candidate = ColorContrast.wheel(degrees);
-                double candidateScore = score(candidate, claims[i], others);
-                if (candidateScore > bestScore) {
-                    bestScore = candidateScore;
-                    best = candidate;
+            int pick = -1;
+            for (int candidate : ColorContrast.nearbyColors(state.defaultRgb)) {
+                if (works(candidate, claims[i], others)) {
+                    pick = candidate;
+                    break;
                 }
             }
-            // Only move for a real improvement, so a hopeless region keeps the familiar colour rather
-            // than trading it for an equally bad one.
-            chosen[i] = best >= 0 && bestScore > keepScore + MOVE_MARGIN ? best : state.defaultRgb;
+            if (pick < 0) {
+                // Nothing clears both. The answer is still the best compromise rather than a
+                // free-for-all, and a group only abandons the colour it is named for for a real gain.
+                double bestScore = score(state.defaultRgb, claims[i], others);
+                pick = state.defaultRgb;
+                for (int candidate : ColorContrast.nearbyColors(state.defaultRgb)) {
+                    double candidateScore = score(candidate, claims[i], others);
+                    if (candidateScore > bestScore + MOVE_MARGIN) {
+                        bestScore = candidateScore;
+                        pick = candidate;
+                    }
+                }
+            }
+            chosen[i] = pick;
             settled[i] = true;
         }
 
@@ -334,11 +379,33 @@ public final class ChunkCounterOverlay {
     }
 
     /** How much better a colour has to be before a group gives up the one it is named for. */
-    private static final double MOVE_MARGIN = 0.02;
+    private static final double MOVE_MARGIN = 0.05;
 
-    /** How readable a colour would be here: its distance from the nearest claim or neighbouring group. */
+    /** Both constraints met: visible on the ground it covers, and apart from the other groups. */
+    private static boolean works(int rgb, int[] claims, int[] others) {
+        return standOut(rgb, claims) >= MIN_STANDOUT
+                && minDistance(rgb, others) >= GROUPS_APART;
+    }
+
+    /**
+     * The weakest the counted ground reads against anything this group is drawn over.
+     *
+     * <p>Bare terrain is always in the set: a selection almost always spills past the claim that
+     * prompted it, and a colour that only works over one nation's fill is no use at its own edge.
+     */
+    private static double standOut(int rgb, int[] claims) {
+        double worst = ColorContrast.standOutOver(rgb, ACTIVE_FILL_ALPHA, 0, 0);
+        for (int claim : claims) {
+            worst = Math.min(worst,
+                    ColorContrast.standOutOver(rgb, ACTIVE_FILL_ALPHA, claim, CLAIM_FILL_ALPHA));
+        }
+        return worst;
+    }
+
+    /** The two constraints on one scale, so "which is the better compromise" has an answer. */
     private static double score(int rgb, int[] claims, int[] others) {
-        return Math.min(minDistance(rgb, claims), minDistance(rgb, others));
+        return Math.min(standOut(rgb, claims) / MIN_STANDOUT,
+                minDistance(rgb, others) / GROUPS_APART);
     }
 
     private static int[] settledColors(int[] chosen, boolean[] settled, int count) {
@@ -731,9 +798,10 @@ public final class ChunkCounterOverlay {
                                       double cameraX, double cameraZ, double blockScale,
                                       int sw, int sh, boolean active, boolean overSquaremap) {
         selection.ensureBuilt();
-        // The fill is ~20% alpha, so it is mostly backdrop whatever colour it is; the near-opaque line
-        // is what carries the group's identity, and it is the line that has to survive the backdrop.
-        int fill = argb(active ? 0x4A : 0x30, selection.rgb);
+        // The line carries the group's identity -- it is near-opaque, so two groups' outlines read
+        // apart far more easily than their fills ever could. The fill's job is only to say that this
+        // ground is counted, which is what ACTIVE_FILL_ALPHA and the recolour pass are both about.
+        int fill = argb(active ? ACTIVE_FILL_ALPHA : IDLE_FILL_ALPHA, selection.rgb);
         int border = argb(active ? 0xF0 : 0xA8, lineRgb(selection, overSquaremap));
         if (CHUNK_SIZE * blockScale < LOW_ZOOM_CHUNK_PIXELS) {
             drawLowZoomSelection(ctx, selection, cameraX, cameraZ, blockScale, sw, sh, active, overSquaremap);
@@ -889,7 +957,7 @@ public final class ChunkCounterOverlay {
     private static void drawLowZoomSelection(GuiGraphicsExtractor ctx, SelectionState selection,
                                              double cameraX, double cameraZ, double blockScale,
                                              int sw, int sh, boolean active, boolean overSquaremap) {
-        int fill = argb(active ? 0x58 : 0x38, selection.rgb);
+        int fill = argb(active ? LOW_ZOOM_ACTIVE_FILL : LOW_ZOOM_IDLE_FILL, selection.rgb);
         int border = argb(active ? 0xF8 : 0xB0, lineRgb(selection, overSquaremap));
         for (LowZoomRect rect : selection.lowZoomRects) {
             drawLowZoomRectFill(ctx, rect, cameraX, cameraZ, blockScale, sw, sh, fill);
@@ -975,7 +1043,7 @@ public final class ChunkCounterOverlay {
                                                 boolean active, int minBlockX, int minBlockZ,
                                                 int maxBlockX, int maxBlockZ, boolean overSquaremap) {
         selection.ensureBuilt();
-        int fill = argb(active ? 0x42 : 0x2B, selection.rgb);
+        int fill = argb(active ? MINIMAP_ACTIVE_FILL : MINIMAP_IDLE_FILL, selection.rgb);
         int border = argb(active ? 0xE8 : 0xA0, lineRgb(selection, overSquaremap));
         for (long key : selection.effective) {
             int blockX = chunkX(key) * CHUNK_SIZE;

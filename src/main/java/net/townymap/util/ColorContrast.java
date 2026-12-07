@@ -53,6 +53,84 @@ public final class ColorContrast {
     }
 
     /**
+     * Alpha-composites {@code rgb} over {@code backdrop} -- what the eye actually receives.
+     *
+     * <p>An overlay colour is never seen neat. The fill goes down at about a quarter opacity and the
+     * outline at about two thirds, so most of what reaches the screen is the map underneath, and a pair
+     * of source colours that measure far apart can land almost on top of each other once composited.
+     */
+    public static int over(int rgb, int alpha, int backdrop) {
+        double a = (alpha & 0xFF) / 255.0;
+        int out = 0;
+        for (int shift = 16; shift >= 0; shift -= 8) {
+            double c = ((rgb >> shift) & 0xFF) * a + ((backdrop >> shift) & 0xFF) * (1 - a);
+            out |= clamp255((int) Math.round(c)) << shift;
+        }
+        return out;
+    }
+
+    /**
+     * The backdrops a claim is judged against: a dark, a mid and a light map.
+     *
+     * <p>Terrain cannot be sampled -- squaremap tiles keep only a GL handle and Xaero's imagery is off
+     * limits -- so the next best thing is to require the separation to hold over the whole range the map
+     * can be, rather than over one assumed grey.
+     */
+    private static final int[] BACKDROPS = {0x303030, 0x7F7F7F, 0xC0C0C0};
+
+    /**
+     * Perceptual distance between two overlay colours as they appear ON the map at {@code alpha},
+     * taking the backdrop that hides the difference best.
+     *
+     * <p>This, not {@link #distance}, is what a legibility threshold belongs on: one number then means
+     * the same thing for a near-opaque outline as for a wash of fill, instead of being 4x stricter on
+     * whichever of the two happens to be more transparent.
+     */
+    public static double screenDistance(int rgbA, int rgbB, int alpha) {
+        double worst = Double.MAX_VALUE;
+        for (int backdrop : BACKDROPS) {
+            worst = Math.min(worst, distance(over(rgbA, alpha, backdrop), over(rgbB, alpha, backdrop)));
+        }
+        return worst;
+    }
+
+    /** {@code 0xRRGGBB} for an OkLab triple, clamped back into sRGB. Inverse of {@link #oklab}. */
+    public static int fromOklab(double lightness, double a, double b) {
+        double l_ = lightness + 0.3963377774 * a + 0.2158037573 * b;
+        double m_ = lightness - 0.1055613458 * a - 0.0638541728 * b;
+        double s_ = lightness - 0.0894841775 * a - 1.2914855480 * b;
+        double l = l_ * l_ * l_;
+        double m = m_ * m_ * m_;
+        double s = s_ * s_ * s_;
+        return (encode(4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s) << 16)
+                | (encode(-1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s) << 8)
+                | encode(-0.0041960863 * l - 0.7034186147 * m + 1.7076147010 * s);
+    }
+
+    /** OkLCh {@code (lightness, chroma, hue-radians)} -- OkLab in polar form, where a hue turn is a
+     *  rotation and "how colourful" is one number instead of two. */
+    public static double[] toLch(int rgb) {
+        double[] lab = oklab(rgb);
+        return new double[]{lab[0], Math.hypot(lab[1], lab[2]), Math.atan2(lab[2], lab[1])};
+    }
+
+    /** {@code 0xRRGGBB} for an OkLCh triple. Out-of-gamut values clamp, which costs a little chroma. */
+    public static int fromLch(double lightness, double chroma, double hue) {
+        return fromOklab(Math.max(0.0, Math.min(1.0, lightness)),
+                chroma * Math.cos(hue), chroma * Math.sin(hue));
+    }
+
+    private static int encode(double linear) {
+        double c = Math.max(0.0, Math.min(1.0, linear));
+        double srgb = c <= 0.0031308 ? c * 12.92 : 1.055 * Math.pow(c, 1 / 2.4) - 0.055;
+        return clamp255((int) Math.round(srgb * 255.0));
+    }
+
+    private static int clamp255(int v) {
+        return v < 0 ? 0 : Math.min(v, 255);
+    }
+
+    /**
      * Scales all three channels up until the strongest hits 255.
      *
      * <p>Keeps the hue and the relative channel mix exactly as they were -- it only stops a mid-tone

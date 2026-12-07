@@ -172,6 +172,10 @@ public class TownyMapConfig {
     /** Town border style. On = smooth squaremap-style outlines (simplified into diagonals, baked into
      *  tiles). Off = the original blocky chunk-aligned outlines drawn directly. */
     public boolean smoothTownOutlines = true;
+    /** Move a claim's colour off a neighbouring claim's when the two would look the same on screen.
+     *  Towns sharing a colour scheme (a nation) always keep matching colours; only the smaller of two
+     *  confusable neighbours gives way, and only as far as it must. Off = exactly what squaremap sent. */
+    public boolean separateClaimColors = true;
     public boolean chunkGridEnabled = false;
     public boolean customOverlaysEnabled = false;
     /** Draw the name next to each custom-overlay marker. Off leaves just the dots. */

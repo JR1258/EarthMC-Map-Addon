@@ -115,8 +115,9 @@ public abstract class MixinGuiMap {
             ),
             remap = false
     )
-    private void onBeforePlayerArrow(GuiGraphicsExtractor ctx, int mouseX, int mouseY,
-                                     float delta, CallbackInfo ci) {
+    private void onBeforePlayerArrow(GuiGraphicsExtractor ctx, CallbackInfo ci) {
+        int mouseX = ctx.mouseX();
+        int mouseY = ctx.mouseY();
         // Clear the search bar when the map is reopened (new GuiMap instance) or panned. Tracked on the
         // raw camera every frame, regardless of dimension. jumpTo() suppresses the next pan-clear so that
         // centre-on-select doesn't wipe the bar.
@@ -186,8 +187,7 @@ public abstract class MixinGuiMap {
      * which is exactly what the check is for.
      */
     @Inject(require = 0, method = "extractRenderState", at = @At("HEAD"), remap = false)
-    private void onExtractRenderStateHead(GuiGraphicsExtractor ctx, int mouseX, int mouseY,
-                                          float delta, CallbackInfo ci) {
+    private void onExtractRenderStateHead(GuiGraphicsExtractor ctx, CallbackInfo ci) {
         TownyMapMod.noteWorldMapInjectAlive();
         restoreCameraOnOpen();
     }
@@ -227,8 +227,9 @@ public abstract class MixinGuiMap {
     }
 
     @Inject(require = 0, method = "renderPreDropdown", at = @At("HEAD"), remap = false)
-    private void onRenderPreDropdown(GuiGraphicsExtractor ctx, int mouseX, int mouseY,
-                                     float delta, CallbackInfo ci) {
+    private void onRenderPreDropdown(GuiGraphicsExtractor ctx, CallbackInfo ci) {
+        int mouseX = ctx.mouseX();
+        int mouseY = ctx.mouseY();
         TownyMapMod.noteWorldMapInjectAlive();
         if (TownyMapMod.isAccessBlocked()) return;
         applyPendingRecentre();

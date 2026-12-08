@@ -1,11 +1,9 @@
 package net.townymap.render;
 
-import com.mojang.renderpearl.api.pipeline.RenderPipeline;
 import com.mojang.blaze3d.platform.NativeImage;
 import net.fabricmc.loader.api.FabricLoader;
 import net.minecraft.client.Minecraft;
-import net.minecraft.client.renderer.RenderPipelines;
-import net.minecraft.client.renderer.texture.DynamicTexture;
+import net.minecraft.client.gui.GuiPipeline;
 import net.minecraft.client.gui.GuiGraphicsExtractor;
 import net.minecraft.client.player.LocalPlayer;
 import net.minecraft.resources.Identifier;
@@ -239,7 +237,7 @@ public final class TownyMinimapOverlay {
             }
             renderChunkCounterSelection(ctx, client, config, mapX, mapY, size, centerX, centerY,
                     playerX, playerZ, pixelsPerBlock, angle, sin, cos, clip);
-            if (squaremapRendered) ctx.extractDeferredElements(0, 0, 0.0F);
+            if (squaremapRendered) ctx.extractDeferredElements();
             return;
         }
 
@@ -377,7 +375,7 @@ public final class TownyMinimapOverlay {
                     clip.left(), clip.top(), clip.right(), clip.bottom());
         }
 
-        ctx.extractDeferredElements(0, 0, 0.0F);
+        ctx.extractDeferredElements();
     }
 
     public static void renderWaypointsOnTop(GuiGraphicsExtractor ctx, MinimapSession session,
@@ -796,7 +794,6 @@ public final class TownyMinimapOverlay {
                 .thenComparing(LabelAnchor::name, String.CASE_INSENSITIVE_ORDER));
         return new VisibleRenderData(chunkTowns, List.copyOf(fillSpans), List.copyOf(edges), List.copyOf(labelAnchors));
     }
-
 
 
     /**
@@ -1450,11 +1447,11 @@ public final class TownyMinimapOverlay {
         // background — both gated on the EMC layer. With that layer off the arrow was queued and then
         // silently dropped, which is exactly what the logs showed: the draw ran, no exception, nothing
         // on screen. Extracting here makes the indicator independent of whatever else is enabled.
-        ctx.extractDeferredElements(0, 0, 0.0F);
+        ctx.extractDeferredElements();
     }
 
     private static void drawXaeroArrowSprite(GuiGraphicsExtractor ctx, int color) {
-        ctx.blit(RenderPipelines.GUI_TEXTURED, XAERO_GUI,
+        ctx.blit(GuiPipeline.TEXTURED, XAERO_GUI,
                 -13, -5,   // centers the 26×28 sprite at the origin
                 0f, 0f,    // UV start in the 256×256 sheet (sprite is at top-left)
                 26, 28,
@@ -1485,7 +1482,7 @@ public final class TownyMinimapOverlay {
         drawCompassLetterOnBorder(ctx, client, "E", centerX, centerY, cos, sin, size, accent, circular);
         drawCompassLetterOnBorder(ctx, client, "S", centerX, centerY, -sin, cos, size, accent, circular);
         drawCompassLetterOnBorder(ctx, client, "W", centerX, centerY, -cos, -sin, size, accent, circular);
-        ctx.extractDeferredElements(0, 0, 0.0F);
+        ctx.extractDeferredElements();
     }
 
     private static void drawCompassLetterOnBorder(GuiGraphicsExtractor ctx, Minecraft client, String letter,
@@ -1601,7 +1598,7 @@ public final class TownyMinimapOverlay {
             matrices.translate(-center, -center);
             TownyMapMod.renderSquaremapMinimapViewport(ctx, playerX, playerZ, pixelsPerBlock,
                     size, size, clip.circular(), clip.radius());
-            ctx.extractDeferredElements(0, 0, 0.0F);
+            ctx.extractDeferredElements();
         } finally {
             matrices.popMatrix();
             int darken = TownyMapMod.getConfig() != null ? TownyMapMod.getConfig().squaremapDarken : 0;
@@ -1833,7 +1830,7 @@ public final class TownyMinimapOverlay {
         return fallback;
     }
 
-    private static final RenderPipeline RING_PIPELINE = RenderPipelines.GUI_TEXTURED;
+    private static final GuiPipeline RING_PIPELINE = GuiPipeline.TEXTURED;
     private static final int RING_PAD = 2;                          // px the shadow extends past the radius
     // Cache for the ring texture (the outline is a static circle that only changes when its size or
     // colour changes, so we rasterise it ONCE into a texture and blit it each frame instead of the
@@ -1893,7 +1890,7 @@ public final class TownyMinimapOverlay {
             if (ringTextureId != null) {
                 client.getTextureManager().release(ringTextureId);
             }
-            client.getTextureManager().register(id, new DynamicTexture(() -> "TownyMap minimap ring", img));
+            ImageTextures.register(client, id, () -> "TownyMap minimap ring", img);
             ringTextureId = id;
             ringCacheSize = size;
             ringCacheColor = color;

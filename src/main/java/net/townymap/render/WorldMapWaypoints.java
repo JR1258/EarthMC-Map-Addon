@@ -3,7 +3,7 @@ package net.townymap.render;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.Font;
 import net.minecraft.client.gui.GuiGraphicsExtractor;
-import net.minecraft.client.renderer.RenderPipelines;
+import net.minecraft.client.gui.GuiPipeline;
 import net.minecraft.resources.Identifier;
 import net.townymap.TownyMapConfig;
 import net.townymap.TownyMapMod;
@@ -143,7 +143,7 @@ public final class WorldMapWaypoints {
             m.scale(markerScale, markerScale);
             int top = -(SPRITE_H - 1);
             if (pin) {
-                ctx.blit(RenderPipelines.GUI_TEXTURED, GUI_TEXTURES, -(w / 2), top, u, SPRITE_V,
+                ctx.blit(GuiPipeline.TEXTURED, GUI_TEXTURES, -(w / 2), top, u, SPRITE_V,
                         w, SPRITE_H, ATLAS, ATLAS, tint);
             }
             if (symbol != null && !symbol.isEmpty()) {

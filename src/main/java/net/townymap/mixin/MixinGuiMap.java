@@ -2,7 +2,7 @@ package net.townymap.mixin;
 
 import com.mojang.blaze3d.platform.InputConstants;
 import net.minecraft.client.Minecraft;
-import net.minecraft.client.renderer.RenderPipelines;
+import net.minecraft.client.gui.GuiPipeline;
 import net.minecraft.client.gui.GuiGraphicsExtractor;
 import net.minecraft.client.input.CharacterEvent;
 import net.minecraft.client.input.KeyEvent;
@@ -147,7 +147,7 @@ public abstract class MixinGuiMap {
                 TownyMapMod.renderHoveredWorldMapChunk(ctx, camX, camZ, mapScale, w, h, worldX, worldZ);
                 TownyMapMod.renderChunkCounter(ctx, camX, camZ, mapScale, w, h, worldX, worldZ);
             }
-            ctx.extractDeferredElements(mouseX, mouseY, delta);
+            ctx.extractDeferredElements();
             clearDepthForXaeroArrowIfAvailable();
             disableDepthTestIfAvailable();
         } catch (Exception e) {
@@ -405,7 +405,7 @@ public abstract class MixinGuiMap {
     private static final Identifier XAERO_GUI = Identifier.fromNamespaceAndPath("xaeroworldmap", "gui/gui.png");
 
     private static void drawXaeroArrowSprite(GuiGraphicsExtractor ctx, int color) {
-        ctx.blit(RenderPipelines.GUI_TEXTURED, XAERO_GUI,
+        ctx.blit(GuiPipeline.TEXTURED, XAERO_GUI,
                 -13, -5,   // screen position (centers the 26-wide sprite at x=0)
                 0f, 0f,    // UV start in the 256×256 sheet (sprite is at top-left)
                 26, 28,    // sprite size
@@ -863,7 +863,6 @@ public abstract class MixinGuiMap {
                 || InputConstants.isKeyDown(InputConstants.KEY_RSHIFT);
     }
 
-
     @org.spongepowered.asm.mixin.Unique
     private void townymap$setSmallWidgetsVisible(boolean visible) {
         try {
@@ -878,7 +877,7 @@ public abstract class MixinGuiMap {
                         || w.getHeight() > sh * TOWNYMAP_MAX_HIDEABLE_FRACTION) {
                     continue;   // too big to be a button; leave it alone
                 }
-                w.visible = visible;
+                w.setVisible(visible);
             }
         } catch (Exception ignored) {
             // Best-effort: Xaero draws most of its map UI itself rather than as widgets.

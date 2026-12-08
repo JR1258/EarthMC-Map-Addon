@@ -1,7 +1,7 @@
 package net.townymap.render;
 
 import net.minecraft.client.Minecraft;
-import net.minecraft.client.renderer.RenderPipelines;
+import net.minecraft.client.gui.GuiPipeline;
 import net.minecraft.client.gui.GuiGraphicsExtractor;
 import net.minecraft.client.gui.components.PlayerFaceExtractor;
 import net.minecraft.world.entity.player.PlayerSkin;
@@ -86,7 +86,7 @@ public final class PlayerHeadRenderer {
 
         Identifier head = PlayerHeadImages.get(name);   // offline: real head fetched from mc-heads.net
         if (head != null) {
-            ctx.blit(RenderPipelines.GUI_TEXTURED, head, cx - size / 2, cy - size / 2, 0f, 0f,
+            ctx.blit(GuiPipeline.TEXTURED, head, cx - size / 2, cy - size / 2, 0f, 0f,
                     size, size, PlayerHeadImages.HEAD_PX, PlayerHeadImages.HEAD_PX,
                     PlayerHeadImages.HEAD_PX, PlayerHeadImages.HEAD_PX);
             return;

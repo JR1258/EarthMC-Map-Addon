@@ -4,10 +4,9 @@ import com.mojang.blaze3d.systems.RenderSystem;
 import com.mojang.renderpearl.api.textures.AddressMode;
 import com.mojang.renderpearl.api.textures.FilterMode;
 import net.minecraft.client.Minecraft;
-import net.minecraft.client.renderer.RenderPipelines;
+import net.minecraft.client.gui.GuiPipeline;
 import net.minecraft.client.gui.GuiGraphicsExtractor;
 import com.mojang.blaze3d.platform.NativeImage;
-import net.minecraft.client.renderer.texture.DynamicTexture;
 import net.minecraft.resources.Identifier;
 import net.townymap.TownyMapConfig;
 import java.awt.BasicStroke;
@@ -225,7 +224,6 @@ public class WorldMapRenderer {
     private List<TownData> filtered;
     private List<TownData> filteredBase;
     private int filteredVersion = -1;
-
 
     public WorldMapRenderer(TownyMapConfig config, SquaremapApiClient api) {
         this.config = config;
@@ -1202,9 +1200,12 @@ public class WorldMapRenderer {
             try {
                 Identifier id = Identifier.fromNamespaceAndPath("townymapaddon",
                         "town_outline_tile/" + layer.name + "/" + loaded.key());
-                OutlineTileTexture tex = new OutlineTileTexture(
-                        () -> "TownyMap " + layer.name + " outline tile " + loaded.key(), loaded.image());
-                client.getTextureManager().register(id, tex);
+                // NEAREST, not LINEAR: the tile is drawn at a non-1:1 scale every frame, and linear
+                // filtering re-blurs it on the GPU no matter how crisp we rasterised it. The 2x
+                // supersample gives the lines enough width to survive the nearest downscale.
+                ImageTextures.register(client, id,
+                        () -> "TownyMap " + layer.name + " outline tile " + loaded.key(),
+                        loaded.image(), ImageTextures.crisp());
                 layer.tiles.put(loaded.key(), id);
                 evictOldOutlineTiles(layer, client);
             } catch (Exception e) {
@@ -1229,7 +1230,7 @@ public class WorldMapRenderer {
         // and NEAREST duplicated random rows of the anti-aliased lines (visible as smudge). Adjacent tiles
         // share their rounded screen edge by construction (x2 of one IS x1 of the next), so there are no
         // gaps to hide, and overlapping translucent AA strokes would double-blend into dark seams anyway.
-        ctx.blit(RenderPipelines.GUI_TEXTURED, texture, x1, y1, 0.0F, 0.0F,
+        ctx.blit(GuiPipeline.TEXTURED, texture, x1, y1, 0.0F, 0.0F,
                 drawW, drawH, OUTLINE_TILE_PIXELS, OUTLINE_TILE_PIXELS, OUTLINE_TILE_PIXELS, OUTLINE_TILE_PIXELS,
                 layer.tint);
     }
@@ -1310,18 +1311,6 @@ public class WorldMapRenderer {
 
     private record LoadedOutlineTile(long key, TownRenderCache snapshot, NativeImage image,
                                      int favVersion, int statusVersion, int flashVersion) {}
-
-    private static final class OutlineTileTexture extends DynamicTexture {
-        private OutlineTileTexture(java.util.function.Supplier<String> name, NativeImage image) {
-            super(name, image);
-            // NEAREST, not LINEAR: the tile is drawn at a non-1:1 scale every frame, and linear filtering
-            // re-blurs it on the GPU no matter how crisp we rasterised it. Nearest keeps the edges hard.
-            // (The 2× supersample above gives the tile enough line width to survive the nearest downscale.)
-            this.sampler = RenderSystem.getSamplerCache().getSampler(
-                    AddressMode.CLAMP_TO_EDGE, AddressMode.CLAMP_TO_EDGE,
-                    FilterMode.NEAREST, FilterMode.NEAREST, false);
-        }
-    }
 
     // ── Shared ring renderer ─────────────────────────────────────────────────
     //

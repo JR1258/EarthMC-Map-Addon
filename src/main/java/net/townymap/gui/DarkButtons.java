@@ -39,7 +39,7 @@ public final class DarkButtons {
                         ignored -> {})
                 .bounds(x, y, w, h).build();
         widget.active = active;
-        widget.extractRenderState(ctx, mouseX, mouseY, 0.0F);
+        widget.extractRenderState(ctx);
     }
 
     public static void draw(GuiGraphicsExtractor ctx, int x, int y, int w, int h, String label,

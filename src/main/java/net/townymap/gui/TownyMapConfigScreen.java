@@ -32,7 +32,6 @@ import java.util.function.IntConsumer;
  */
 public class TownyMapConfigScreen extends Screen {
 
-
     // ── Layout metrics ────────────────────────────────────────────────────────
     private static final int ROW_H = 24;
     private static final int SECTION_HEADER_H = 18;
@@ -489,7 +488,6 @@ public class TownyMapConfigScreen extends Screen {
             action("Clear API Key", this::clearApiKey);
         }
 
-
         this.addRenderableWidget(
                 Button.builder(Component.literal("Reset All"), b -> {
                     TownyMapConfig d = new TownyMapConfig();
@@ -639,11 +637,11 @@ public class TownyMapConfigScreen extends Screen {
             boolean show = r.visible && rowY + 20 >= top + 2 && rowY <= bottom - 2;
             if (r.control != null) {
                 r.control.setY(rowY);
-                r.control.visible = show;
+                r.control.setVisible(show);
             }
             if (r.reset != null) {
                 r.reset.setY(rowY);
-                r.reset.visible = show;
+                r.reset.setVisible(show);
             }
         }
     }
@@ -688,7 +686,7 @@ public class TownyMapConfigScreen extends Screen {
         if (btn == InputConstants.MOUSE_BUTTON_RIGHT) {
             for (Row r : rows) {
                 if (r.control instanceof CycleButton<?> cycling
-                        && r.control.visible && r.control.isMouseOver(mx, my)) {
+                        && r.control.isVisible() && r.control.isMouseOver(mx, my)) {
                     ((CycleButtonAccessor) cycling).townymap$cycle(-1);
                     lastRightCycleNs = System.nanoTime();
                     lastRightCycleX = mx;
@@ -816,7 +814,6 @@ public class TownyMapConfigScreen extends Screen {
         submitApiKey();
     }
 
-
     private String apiKeyChatLabel() {
         return net.townymap.api.ApiKeyCapture.armed()
                 ? "Reading chat... " + net.townymap.api.ApiKeyCapture.secondsLeft() + "s left"
@@ -901,7 +898,10 @@ public class TownyMapConfigScreen extends Screen {
     // ── Rendering ─────────────────────────────────────────────────────────────────
 
     @Override
-    public void extractRenderState(GuiGraphicsExtractor ctx, int mouseX, int mouseY, float delta) {
+    public void extractRenderState(GuiGraphicsExtractor ctx) {
+        int mouseX = ctx.mouseX();
+        int mouseY = ctx.mouseY();
+        float delta = ctx.partialTicks();
         // UI Scale: shrink the whole screen around its centre; the mouse is un-scaled to match so hover/clicks
         // still line up (mouseClicked/mouseScrolled un-scale the same way).
         if (!UiScale.active()) { drawContent(ctx, mouseX, mouseY, delta); return; }
@@ -918,7 +918,7 @@ public class TownyMapConfigScreen extends Screen {
         refreshResetStates();
         // Highlight before the widgets so the tint sits under the controls, not over them.
         drawRowHighlight(ctx, mouseX, mouseY);
-        super.extractRenderState(ctx, mouseX, mouseY, delta);
+        super.extractRenderState(ctx);
         if (DarkButtons.enabled()) drawDarkWidgetOverlay(ctx, mouseX, mouseY);
         ctx.centeredText(this.font, this.title, this.width / 2, 14, 0xFFFFFFFF);
         drawSidebar(ctx, mouseX, mouseY);
@@ -933,7 +933,7 @@ public class TownyMapConfigScreen extends Screen {
      *  widgets stay underneath and keep handling clicks; we just paint over their visible ones. */
     private void drawDarkWidgetOverlay(GuiGraphicsExtractor ctx, int mouseX, int mouseY) {
         for (var child : this.children()) {
-            if (child instanceof AbstractWidget w && w.visible
+            if (child instanceof AbstractWidget w && w.isVisible()
                     && (w instanceof Button || w instanceof CycleButton<?>)) {
                 DarkButtons.draw(ctx, w.getX(), w.getY(), w.getWidth(), w.getHeight(),
                         w.getMessage().getString(), w.active, 0xFFFFFFFF, mouseX, mouseY);

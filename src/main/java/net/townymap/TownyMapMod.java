@@ -757,7 +757,6 @@ public class TownyMapMod implements ClientModInitializer {
         return STATUS_MODES[idx];
     }
 
-
     private static String onOff(boolean enabled) {
         return enabled ? "ON" : "OFF";
     }
@@ -1351,7 +1350,7 @@ public class TownyMapMod implements ClientModInitializer {
                 armedMapDismiss = false;                  // camera moved → it was a pan-drag → keep the result
             } else {
                 Minecraft mc = Minecraft.getInstance();
-                boolean released = mc != null && mc.mouseHandler != null && !mc.mouseHandler.isLeftPressed();
+                boolean released = mc != null && mc.mouseHandler != null && !net.townymap.input.MouseButtons.leftHeld(mc);
                 if (released || System.currentTimeMillis() - armTimeMs >= DISMISS_DELAY_MS) {
                     armedMapDismiss = false;
                     dismissOnMapClick();                  // released (or timed out) without panning → click-away
@@ -1768,7 +1767,6 @@ public class TownyMapMod implements ClientModInitializer {
             }
         }
     }
-
 
     // Scale for our minimap text so it matches Xaero's own info/coordinate text. Xaero draws that
     // text inside its 1/xaeroScale matrix, i.e. at minimapScale/screenScale of the base font; ours
@@ -2656,7 +2654,6 @@ public class TownyMapMod implements ClientModInitializer {
                 && client.gui.screen().getClass().getName().startsWith("xaero.map.gui.");
     }
 
-
     private static volatile long worldMapClosedSinceMs = 0;
 
     private static void tickWorldMapOpenState() {
@@ -3247,8 +3244,8 @@ public class TownyMapMod implements ClientModInitializer {
         int[] widths = new int[4];
         int total = gap * 3;
         for (int i = 0; i < 4; i++) { widths[i] = tr.width(ARCHIVE_NAV_LABELS[i]) + padX * 2; total += widths[i]; }
-        int mouseX = (int) (client.mouseHandler.xpos() * screenW / client.getWindow().getWidth());
-        int mouseY = (int) (client.mouseHandler.ypos() * client.getWindow().getGuiScaledHeight() / client.getWindow().getHeight());
+        int mouseX = (int) client.mouseHandler.getScaledXPos(client.getWindow());
+        int mouseY = (int) client.mouseHandler.getScaledYPos(client.getWindow());
 
         archiveNavY1 = y - 1; archiveNavY2 = y + h; archiveNavVisible = true;
         int cx = (screenW - total) / 2;

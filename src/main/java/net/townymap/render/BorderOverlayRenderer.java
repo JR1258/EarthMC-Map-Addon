@@ -43,8 +43,8 @@ final class BorderOverlayRenderer {
                 t.setDaemon(true);
                 return t;
             });
-    private static final com.mojang.renderpearl.api.pipeline.RenderPipeline SNAPSHOT_PIPELINE =
-            net.minecraft.client.renderer.RenderPipelines.GUI_TEXTURED;
+    private static final net.minecraft.client.gui.GuiPipeline SNAPSHOT_PIPELINE =
+            net.minecraft.client.gui.GuiPipeline.TEXTURED;
 
     private final TownyMapConfig config;
     // Populated off-thread at startup: decoding ~244k points takes a moment and must not stall the first frame.
@@ -320,7 +320,7 @@ final class BorderOverlayRenderer {
             }
             net.minecraft.resources.Identifier id = net.minecraft.resources.Identifier.fromNamespaceAndPath(
                     "townymapaddon", "border-snapshot/" + (snapshotSerial++));
-            client.getTextureManager().register(id, new SnapshotTexture(() -> "border snapshot", image));
+            ImageTextures.register(client, id, () -> "border snapshot", image, ImageTextures.smooth());
 
             Snapshot old = snapshot;
             snapshot = new Snapshot(id, p.width(), p.height(), p.worldW(), p.worldH(),
@@ -475,18 +475,6 @@ final class BorderOverlayRenderer {
     }
 
     /** Smooth sampling, so the supersampled snapshot resolves cleanly instead of aliasing on downscale. */
-    private static final class SnapshotTexture extends net.minecraft.client.renderer.texture.DynamicTexture {
-        private SnapshotTexture(java.util.function.Supplier<String> name,
-                                com.mojang.blaze3d.platform.NativeImage image) {
-            super(name, image);
-            this.sampler = com.mojang.blaze3d.systems.RenderSystem.getSamplerCache().getSampler(
-                    com.mojang.renderpearl.api.textures.AddressMode.CLAMP_TO_EDGE,
-                    com.mojang.renderpearl.api.textures.AddressMode.CLAMP_TO_EDGE,
-                    com.mojang.renderpearl.api.textures.FilterMode.LINEAR,
-                    com.mojang.renderpearl.api.textures.FilterMode.LINEAR,
-                    false);
-        }
-    }
 
     /** Physical pixels per GUI pixel to rasterise at — the window's scale factor, capped. */
     private static double renderDensity() {

@@ -125,7 +125,9 @@ public final class ApiKeyCapture {
         // One slot rather than a field: the visitor is called inline and the result is read on the
         // same thread before this returns, so there is nothing to share.
         final String[] best = { null };
-        message.visit((style, text) -> {
+        // 26.4 split the visitors: visit(..) now also takes the initial value it threads through,
+        // and visitWithoutResult is the form for a walk like this one that never short-circuits.
+        message.visitWithoutResult((style, text) -> {
             best[0] = longer(best[0], findKey(text));
             if (style != null) {
                 if (style.getClickEvent() instanceof ClickEvent.CopyToClipboard copy) {

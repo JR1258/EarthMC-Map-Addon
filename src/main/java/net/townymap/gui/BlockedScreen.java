@@ -46,7 +46,10 @@ public final class BlockedScreen extends Screen {
     }
 
     @Override
-    public void extractRenderState(GuiGraphicsExtractor ctx, int mouseX, int mouseY, float delta) {
+    public void extractRenderState(GuiGraphicsExtractor ctx) {
+        int mouseX = ctx.mouseX();
+        int mouseY = ctx.mouseY();
+        float delta = ctx.partialTicks();
         int w = Math.min(this.width - 60, 380);
         int left = (this.width - w) / 2;
         int top = this.height / 2 - 70;
@@ -65,7 +68,7 @@ public final class BlockedScreen extends Screen {
 
         // Widgets last; see ApiKeyNoticeScreen. "Message the developer" and "Acknowledge" were
         // buried under this panel exactly the same way.
-        super.extractRenderState(ctx, mouseX, mouseY, delta);
+        super.extractRenderState(ctx);
     }
 
     /** Esc dismisses it like the button; this is a notice, not a wall. */

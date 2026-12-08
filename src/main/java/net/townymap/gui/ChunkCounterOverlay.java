@@ -405,7 +405,7 @@ public final class ChunkCounterOverlay {
         Minecraft client = Minecraft.getInstance();
         if (client == null || client.mouseHandler == null) return;
         if (shapeDragging) {   // sweeping a rectangle: track the far corner, commit on release
-            if (client.mouseHandler.isRightPressed()) {
+            if (net.townymap.input.MouseButtons.rightHeld(client)) {
                 shapeCurrentX = floorToChunk(worldX);
                 shapeCurrentZ = floorToChunk(worldZ);
             } else {
@@ -418,7 +418,7 @@ public final class ChunkCounterOverlay {
             }
             return;
         }
-        if (client.mouseHandler.isRightPressed()) {
+        if (net.townymap.input.MouseButtons.rightHeld(client)) {
             long key = key(floorToChunk(worldX), floorToChunk(worldZ));
             if (key != lastRightDownKey) {
                 applyDragPath(activeSelection(TownyMapMod.getConfig()), lastRightDownKey, key);

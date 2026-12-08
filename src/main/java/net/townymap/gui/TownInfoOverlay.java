@@ -463,7 +463,7 @@ public final class TownInfoOverlay {
                 .bounds(x1, y1, x2 - x1, y2 - y1)
                 .build();
         button.active = active;
-        button.extractRenderState(ctx, mouseX, mouseY, 0.0F);
+        button.extractRenderState(ctx);
     }
 
     private static String normalizeDiscordUrl(String discord) {

@@ -2,7 +2,6 @@ package net.townymap.render;
 
 import net.minecraft.client.Minecraft;
 import com.mojang.blaze3d.platform.NativeImage;
-import net.minecraft.client.renderer.texture.DynamicTexture;
 import net.minecraft.resources.Identifier;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -79,7 +78,7 @@ public final class PlayerHeadImages {
                 try {
                     NativeImage img = NativeImage.read(data);   // texture upload must run on the render thread
                     Identifier id = Identifier.fromNamespaceAndPath("townymapaddon", "head/" + key.replaceAll("[^a-z0-9_]", "_"));
-                    mc.getTextureManager().register(id, new DynamicTexture(() -> "head " + key, img));
+                    ImageTextures.register(mc, id, () -> "head " + key, img);
                     Identifier evicted = null;
                     synchronized (LOADED) {
                         LOADED.put(key, id);

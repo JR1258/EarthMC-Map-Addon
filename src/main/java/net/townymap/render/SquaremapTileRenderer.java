@@ -1,14 +1,12 @@
 package net.townymap.render;
 
-import com.mojang.renderpearl.api.pipeline.RenderPipeline;
 import com.mojang.blaze3d.systems.RenderSystem;
 import com.mojang.renderpearl.api.textures.AddressMode;
 import com.mojang.renderpearl.api.textures.FilterMode;
 import net.minecraft.client.Minecraft;
-import net.minecraft.client.renderer.RenderPipelines;
+import net.minecraft.client.gui.GuiPipeline;
 import net.minecraft.client.gui.GuiGraphicsExtractor;
 import com.mojang.blaze3d.platform.NativeImage;
-import net.minecraft.client.renderer.texture.DynamicTexture;
 import net.minecraft.resources.Identifier;
 import net.townymap.TownyMapConfig;
 import org.slf4j.Logger;
@@ -59,7 +57,7 @@ final class SquaremapTileRenderer {
     private static final int MOVING_CURRENT_ZOOM_PREFETCH_REQUESTS = 8;
     private static final int MOVING_ADJACENT_ZOOM_PREFETCH_REQUESTS = 3;
     private static final double PREFETCH_LEAD_VIEWPORTS = 0.75;
-    private static final RenderPipeline PIPELINE = RenderPipelines.GUI_TEXTURED;
+    private static final GuiPipeline PIPELINE = GuiPipeline.TEXTURED;
 
     private final TownyMapConfig config;
     private final HttpClient http;
@@ -612,9 +610,8 @@ final class SquaremapTileRenderer {
                 if (old != null) {
                     client.getTextureManager().release(old);
                 }
-                DynamicTexture texture =
-                        new SmoothTileTexture(() -> "TownyMap squaremap tile " + key, loaded.image());
-                client.getTextureManager().register(id, texture);
+                ImageTextures.register(client, id, () -> "TownyMap squaremap tile " + key,
+                        loaded.image(), ImageTextures.smooth());
                 textures.put(key, id);
                 textureLoadedAt.put(key, System.currentTimeMillis());
                 failedAt.remove(key);
@@ -1028,15 +1025,4 @@ final class SquaremapTileRenderer {
         }
     }
 
-    private static final class SmoothTileTexture extends DynamicTexture {
-        private SmoothTileTexture(java.util.function.Supplier<String> name, NativeImage image) {
-            super(name, image);
-            this.sampler = RenderSystem.getSamplerCache().getSampler(
-                    AddressMode.CLAMP_TO_EDGE,
-                    AddressMode.CLAMP_TO_EDGE,
-                    FilterMode.LINEAR,
-                    FilterMode.LINEAR,
-                    false);
-        }
-    }
 }

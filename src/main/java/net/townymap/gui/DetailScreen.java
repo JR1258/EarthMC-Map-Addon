@@ -376,7 +376,10 @@ public class DetailScreen extends Screen {
     }
 
     @Override
-    public void extractRenderState(GuiGraphicsExtractor ctx, int mouseX, int mouseY, float delta) {
+    public void extractRenderState(GuiGraphicsExtractor ctx) {
+        int mouseX = ctx.mouseX();
+        int mouseY = ctx.mouseY();
+        float delta = ctx.partialTicks();
         net.townymap.TownyMapMod.setTextInputActive(searchFocused && hasSearch());
         // UI Scale: shrink the whole panel around the screen centre; the mouse is un-scaled to match.
         if (!UiScale.active()) { drawContent(ctx, mouseX, mouseY, delta); return; }
@@ -531,12 +534,12 @@ public class DetailScreen extends Screen {
         ctx.fill(panelLeft, bodyBottom(), right, bodyBottom() + 1, 0x663A3D42);
         ctx.fill(panelLeft, bodyBottom() + 1, right, bottom, 0xAA14161A);
         drawScrollbar(ctx);
-        super.extractRenderState(ctx, mouseX, mouseY, delta);
+        super.extractRenderState(ctx);
         // The vanilla widgets self-render in the light textured style, so with "Dark Buttons" on we paint
         // the flat dark style over them. The real widgets stay underneath and keep handling clicks.
         if (DarkButtons.enabled()) {
             for (var child : this.children()) {
-                if (child instanceof net.minecraft.client.gui.components.AbstractWidget w && w.visible) {
+                if (child instanceof net.minecraft.client.gui.components.AbstractWidget w && w.isVisible()) {
                     DarkButtons.draw(ctx, w.getX(), w.getY(), w.getWidth(), w.getHeight(),
                             w.getMessage().getString(), w.active, 0xFFFFFFFF, mouseX, mouseY);
                 }

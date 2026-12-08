@@ -214,10 +214,8 @@ public final class TownSearchOverlay {
         boolean eh = false;
         net.minecraft.client.Minecraft hmc = net.minecraft.client.Minecraft.getInstance();
         if (hmc != null && hmc.getWindow() != null && hmc.getWindow().getScreenWidth() > 0) {
-            double hmx = hmc.mouseHandler.xpos() * hmc.getWindow().getGuiScaledWidth()
-                    / (double) hmc.getWindow().getScreenWidth();
-            double hmy = hmc.mouseHandler.ypos() * hmc.getWindow().getGuiScaledHeight()
-                    / (double) hmc.getWindow().getScreenHeight();
+            double hmx = hmc.mouseHandler.getScaledXPos(hmc.getWindow());
+            double hmy = hmc.mouseHandler.getScaledYPos(hmc.getWindow());
             eh = hmx >= ex && hmx <= expandX2 && hmy >= y && hmy <= expandY2;
         }
         ctx.fill(ex - 1, y - 1, expandX2 + 1, expandY2 + 1, eh ? ACTIVE_BORDER : border);
@@ -422,7 +420,7 @@ public final class TownSearchOverlay {
         if (!textDragging) return;
         boolean held = focused && leftMouseHeld(mc);
         if (held) {
-            caret = charIndexAtX(sw, mc.mouseHandler.xpos() * sw / (double) mc.getWindow().getWidth());
+            caret = charIndexAtX(sw, mc.mouseHandler.getScaledXPos(mc.getWindow()));
         } else {
             textDragging = false;
             if (selAnchor == caret) selAnchor = -1;
@@ -626,7 +624,6 @@ public final class TownSearchOverlay {
                 || InputConstants.isKeyDown(InputConstants.KEY_LGUI)
                 || InputConstants.isKeyDown(InputConstants.KEY_RGUI);
     }
-
 
     public static String query() {
         return query;
@@ -1265,7 +1262,7 @@ public final class TownSearchOverlay {
         } else {
             Button button = Button.builder(coloredText(label, 0xFFFFFF), ignored -> {})
                     .bounds(bx, by, bw, bh).build();
-            button.extractRenderState(ctx, scaledMouseX(), scaledMouseY(), 0.0F);
+            button.extractRenderState(ctx);
         }
     }
 
@@ -1583,7 +1580,7 @@ public final class TownSearchOverlay {
             Button button = Button.builder(coloredText(label, 0xFFFFFF), ignored -> {})
                     .bounds(x, y, FAVORITES_WIDTH, ROW_HEIGHT)
                     .build();
-            button.extractRenderState(ctx, scaledMouseX(), scaledMouseY(), 0.0F);
+            button.extractRenderState(ctx);
         }
         if (!favoritesOpen) return;
 
@@ -1930,14 +1927,13 @@ public final class TownSearchOverlay {
             return;
         }
         int y = top();
-        double my = mc.mouseHandler.ypos() * mc.getWindow().getGuiScaledHeight()
-                / (double) mc.getWindow().getScreenHeight();
+        double my = mc.mouseHandler.getScaledYPos(mc.getWindow());
         if (UiScale.active()) my = UiScale.unscale(my, y + ROW_HEIGHT / 2.0);
         dragStackTo(my, trackTop(y, shown), trackHeight(shown), shown, rows.size());
     }
 
     private static boolean leftMouseHeld(Minecraft mc) {
-        return mc.mouseHandler != null && mc.mouseHandler.isLeftPressed();
+        return mc.mouseHandler != null && net.townymap.input.MouseButtons.leftHeld(mc);
     }
 
     private static void resetStack() {

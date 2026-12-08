@@ -160,7 +160,10 @@ public final class ApiKeyNoticeScreen extends Screen {
     }
 
     @Override
-    public void extractRenderState(GuiGraphicsExtractor ctx, int mouseX, int mouseY, float delta) {
+    public void extractRenderState(GuiGraphicsExtractor ctx) {
+        int mouseX = ctx.mouseX();
+        int mouseY = ctx.mouseY();
+        float delta = ctx.partialTicks();
         int w = panelWidth();
         int h = panelHeight();
         int left = (this.width - w) / 2;
@@ -188,7 +191,7 @@ public final class ApiKeyNoticeScreen extends Screen {
         // clickable, and all but invisible. That is how this screen shipped, and why its two buttons
         // were never found -- not clipped, not mispositioned, just buried. TownyMapConfigScreen
         // draws in this order for the same reason, and says so above its row highlight.
-        super.extractRenderState(ctx, mouseX, mouseY, delta);
+        super.extractRenderState(ctx);
     }
 
     /**

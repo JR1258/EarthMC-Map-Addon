@@ -132,6 +132,15 @@ jobs:
               echo "${name}" >> mc_ids.txt
               continue
             fi
+            # A name can match in more than one version-type group -- 26.4 matches both the
+            # Minecraft version and something else, and picking the wrong one is rejected at upload
+            # with errorCode 1009, "belongs to an invalid dependency". List every candidate so the
+            # right id can be passed explicitly through the bare-integer escape hatch above.
+            echo "Candidates for '${name}':" >&2
+            jq -r --arg n "${name}" \
+              'map(select(.name == $n or .slug == $n))
+               | map("  id=\(.id) typeId=\(.gameVersionTypeID) name=\(.name) slug=\(.slug)")
+               | join("\n")' <<< "${versions_json}" >&2
             id="$(jq -r --arg n "${name}" \
               'map(select(.name == $n or .slug == $n)) | .[0].id // empty' <<< "${versions_json}")"
             if [[ -z "${id}" ]]; then

@@ -808,12 +808,6 @@ public class TownyMapMod implements ClientModInitializer {
         return apiClient == null ? List.of() : apiClient.getTowns();
     }
 
-    /** The same, for one named world rather than the one the map is pointed at. */
-    public static List<TownData> currentTowns(String world) {
-        if (apiClient == null) return List.of();
-        return world == null || world.isBlank() ? apiClient.getTowns() : apiClient.getTowns(world);
-    }
-
     /** The nation a town belongs to (from the squaremap tooltips), or null if it is nationless. */
     public static String townNationOf(String townKey) {
         return townNationAt(townKey);

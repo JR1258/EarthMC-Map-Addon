@@ -947,7 +947,16 @@ public final class TownyMinimapOverlay {
      */
     private static int townEdgeColor(int argb, boolean overSquaremap) {
         if (overSquaremap) return argb;
-        return 0xFF000000 | net.townymap.util.ColorContrast.atFullBrightness(argb & 0xFFFFFF);
+        int r = (argb >> 16) & 0xFF;
+        int g = (argb >> 8) & 0xFF;
+        int b = argb & 0xFF;
+        int peak = Math.max(r, Math.max(g, b));
+        if (peak > 0) {
+            r = r * 255 / peak;
+            g = g * 255 / peak;
+            b = b * 255 / peak;
+        }
+        return 0xFF000000 | (r << 16) | (g << 8) | b;
     }
 
     private static void drawVisibleTownEdges(GuiGraphicsExtractor ctx, List<ChunkEdge> edges, TownyMapConfig config) {

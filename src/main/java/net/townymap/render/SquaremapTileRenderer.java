@@ -613,7 +613,7 @@ final class SquaremapTileRenderer {
                     client.getTextureManager().release(old);
                 }
                 DynamicTexture texture =
-                        new SmoothTileTexture(() -> "TownyMap squaremap tile " + key, loaded.image());
+                        new CrispTileTexture(() -> "TownyMap squaremap tile " + key, loaded.image());
                 client.getTextureManager().register(id, texture);
                 textures.put(key, id);
                 textureLoadedAt.put(key, System.currentTimeMillis());
@@ -1028,14 +1028,15 @@ final class SquaremapTileRenderer {
         }
     }
 
-    private static final class SmoothTileTexture extends DynamicTexture {
-        private SmoothTileTexture(java.util.function.Supplier<String> name, NativeImage image) {
+    /** Map tile drawn with nearest sampling, so each block stays a sharp square at any zoom. */
+    private static final class CrispTileTexture extends DynamicTexture {
+        private CrispTileTexture(java.util.function.Supplier<String> name, NativeImage image) {
             super(name, image);
             this.sampler = RenderSystem.getSamplerCache().getSampler(
                     AddressMode.CLAMP_TO_EDGE,
                     AddressMode.CLAMP_TO_EDGE,
-                    FilterMode.LINEAR,
-                    FilterMode.LINEAR,
+                    FilterMode.NEAREST,
+                    FilterMode.NEAREST,
                     false);
         }
     }

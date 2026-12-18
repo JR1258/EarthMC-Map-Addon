@@ -290,6 +290,272 @@ public final class DetailPages {
         };
     }
 
+    /**
+     * The Falling tab's options, mirrored by DetailScreen's chip row so the strip and the data agree.
+     * Two groups on one strip: the first FALLING_SORT_FIRST pick WHICH towns, the rest pick the ORDER --
+     * so "Snipe" and "Balance" combine into the richest towns you could snipe, "Snipe" and "Chunks" into the
+     * biggest.
+     */
+    public static String[] fallingFilters() {
+        return new String[]{ "None", "Open", "Capital", "Snipe", "Soonest", "Balance", "Chunks" };
+    }
+
+    /** Index of the first ordering option in fallingFilters(). */
+    public static final int FALLING_SORT_FIRST = 4;
+
+    /**
+     * Towns about to fall: their mayor's 42-day mark lands at a new day inside the next two weeks.
+     * Soonest first; a row opens the town.
+     *
+     * @param filter indexes fallingFilters(): 0 everything, 1 open, 2 capitals, 3 snipeable
+     * @param sort   0 soonest first, 1 richest first, 2 biggest first
+     */
+    public static Page falling(int filter, int sort) {
+        List<DetailScreen.Block> b = new ArrayList<>();
+        if (!TownyMapMod.apiKeyState().usable()) {
+            b.add(new DetailScreen.Wide("Falling", "Needs an EarthMC API key: a mayor's last-online date"
+                    + " only comes from the keyed API. Settings -> EarthMC API Key."));
+            return new Page(Kind.STATS, "Info Panel", "towns about to fall", b, null, null);
+        }
+        if (!TownyMapMod.viewingEarth()) {
+            b.add(new DetailScreen.Wide("Scope", TownyMapMod.activeWorldName()
+                    + " only - towns with a claim here, not every town"));
+        }
+        List<TownyMapMod.FallingTown> all = TownyMapMod.fallingTowns();
+        long now = System.currentTimeMillis();
+        List<TownyMapMod.FallingTown> live = new ArrayList<>(all.size());
+        int open = 0, capitals = 0, snipe = 0;
+        for (TownyMapMod.FallingTown f : all) {
+            if (f.fallAtMs() <= now) continue;   // fell since the pass ran -- it is a ruin now, not news
+            live.add(f);
+            if (f.open()) open++;
+            if (f.capital()) capitals++;
+            if (f.snipeable()) snipe++;
+        }
+
+        if (live.isEmpty() && !TownyMapMod.fallingComplete()) {
+            b.add(new Cols(List.of(Col.live("Falling", () -> TownyMapMod.fallingTotal() == 0
+                    ? "reading every town..."
+                    : "checking mayors " + TownyMapMod.fallingChecked() + " / " + TownyMapMod.fallingTotal()))));
+            return new Page(Kind.STATS, "Info Panel",
+                    "every mayor's last online, a hundred at a time - this one takes a minute", b, null, null);
+        }
+
+        b.add(new Cols(List.of(
+                new Col("Falling", String.valueOf(live.size())),
+                new Col("Open", String.valueOf(open)),
+                new Col("Capitals", String.valueOf(capitals)),
+                new Col("Snipeable", String.valueOf(snipe)))));
+        if (!TownyMapMod.fallingComplete()) {
+            b.add(new Cols(List.of(Col.live("Still checking", () ->
+                    TownyMapMod.fallingChecked() + " / " + TownyMapMod.fallingTotal() + " mayors"))));
+        }
+        b.add(new Rule());
+
+        // Richest first is what a sniper wants: the bank is what passes to whoever takes the town. Ties
+        // keep the soonest-first order the list arrives in, so equal banks still read by urgency.
+        if (sort == 1) live.sort((x, y) -> Double.compare(y.balance(), x.balance()));
+        // Biggest first: the land is what a sniper or a looter is after. Stable, like Balance, so towns of
+        // the same size still read soonest first.
+        else if (sort == 2) live.sort((x, y) -> Integer.compare(y.chunks(), x.chunks()));
+        List<DetailScreen.RefLine> lines = new ArrayList<>();
+        for (TownyMapMod.FallingTown f : live) {
+            boolean keep = switch (filter) {
+                case 1 -> f.open();
+                case 2 -> f.capital();
+                case 3 -> f.snipeable();
+                default -> true;
+            };
+            if (keep) lines.add(new DetailScreen.RefLine(new Ref(Kind.TOWN, f.name()), fallingSuffix(f, now, sort)));
+        }
+        String[] names = fallingFilters();
+        String which = filter > 0 && filter < names.length ? names[filter].toLowerCase(java.util.Locale.ROOT) : "";
+        if (lines.isEmpty()) {
+            b.add(new DetailScreen.Wide("Falling", which.isEmpty()
+                    ? "No town falls in the next 14 days."
+                    : "No " + (filter == 3 ? "snipeable" : which) + " town falls in the next 14 days."));
+        } else {
+            b.add(new DetailScreen.RefLineList("Falling", lines, true));
+        }
+        return new Page(Kind.STATS, "Info Panel",
+                "next 14 days, " + (sort == 1 ? "richest" : sort == 2 ? "biggest" : "soonest") + " first"
+                        + (which.isEmpty() ? "" : " - " + which + " only"), b, null, null);
+    }
+
+    /**
+     * "in 1d 21h · Capital · Snipe · 4500g · Japan · 172 chunks". What the list is ordered by leads, then
+     * the flags, because the row is cut from the right when it runs long and those are what the options
+     * act on -- so under Balance the gold moves to the front, and under Chunks the size does.
+     */
+    private static String fallingSuffix(TownyMapMod.FallingTown f, long now, int sort) {
+        long mins = Math.max(0, (f.fallAtMs() - now) / 60_000L);
+        long d = mins / (24 * 60), h = (mins / 60) % 24, m = mins % 60;
+        StringBuilder sb = new StringBuilder();
+        if (sort == 1) sb.append(money(f.balance())).append(" \u00b7 ");
+        else if (sort == 2) sb.append(f.chunks()).append(" chunks \u00b7 ");
+        sb.append("in ");
+        if (d > 0) sb.append(d).append("d ").append(h).append('h');
+        else if (h > 0) sb.append(h).append("h ").append(m).append('m');
+        else sb.append(m).append('m');
+        if (f.capital()) sb.append(" \u00b7 Capital");
+        if (f.snipeable()) sb.append(" \u00b7 Snipe");
+        else if (f.open()) sb.append(" \u00b7 Open");
+        if (sort != 1) sb.append(" \u00b7 ").append(money(f.balance()));
+        sb.append(" \u00b7 ").append(f.nation() == null || f.nation().isBlank() ? "No nation" : f.nation());
+        if (sort != 2) sb.append(" \u00b7 ").append(f.chunks()).append(" chunks");
+        return sb.toString();
+    }
+
+    // ── Nation checkup ──────────────────────────────────────────────────────
+
+    /**
+     * Every town in one nation and how it stands: about to fall, overclaimed, losing residents -- riskiest
+     * first, so the towns that need a word from the leader are at the top. A row opens the town.
+     */
+    public static Page checkup(String nation) {
+        List<DetailScreen.Block> b = new ArrayList<>();
+        if (!TownyMapMod.apiKeyState().usable()) {
+            b.add(new DetailScreen.Wide("Checkup", "Needs an EarthMC API key: mayors' and residents' last-online"
+                    + " dates only come from the keyed API. Settings -> EarthMC API Key."));
+            return new Page(Kind.STATS, "Info Panel", "nation checkup", b, null, null);
+        }
+        if (nation == null || nation.isBlank()) {
+            b.add(new DetailScreen.Wide("Checkup", "Type a nation in the box below to check on every one of"
+                    + " its towns. Your own is picked for you once your player record has loaded."));
+            return new Page(Kind.STATS, "Info Panel", "nation checkup", b, null, null);
+        }
+        TownyMapMod.NationCheckup c = TownyMapMod.nationCheckup(nation);
+        if (c == null) {
+            b.add(new Cols(List.of(Col.live("Checking " + nation, () -> {
+                String p = TownyMapMod.checkupProgress();
+                return p.isEmpty() ? "starting..." : p;
+            }))));
+            return new Page(Kind.STATS, "Info Panel",
+                    "every town, its mayor and its residents - a big nation takes a few seconds", b, null, null);
+        }
+        if (c.towns().isEmpty()) {
+            b.add(new DetailScreen.Wide(c.nation(), "No towns of this nation are on the map."));
+            return new Page(Kind.STATS, "Info Panel", "nation checkup", b, null, null);
+        }
+
+        long now = System.currentTimeMillis();
+        int falling = 0, overclaimed = 0, purgingResidents = 0, residents = 0, chunks = 0, maxChunks = 0;
+        double bank = 0;
+        for (TownyMapMod.CheckupTown t : c.towns()) {
+            if (t.fallingSoon(now)) falling++;
+            if (t.overclaimed()) overclaimed++;
+            purgingResidents += t.purging14();
+            residents += t.residents();
+            chunks += t.chunks();
+            if (t.maxChunks() > 0) maxChunks += t.maxChunks();
+            bank += t.balance();
+        }
+        b.add(new Cols(List.of(
+                new Col("Towns", String.valueOf(c.towns().size())),
+                new Col("Falling in 14d", String.valueOf(falling)),
+                new Col("Overclaimed", String.valueOf(overclaimed)),
+                new Col("Purging in 14d", purgingResidents + (purgingResidents == 1 ? " resident" : " residents")))));
+        b.add(new Cols(List.of(
+                new Col("Chunks", chunks + (maxChunks > 0 ? " / " + maxChunks : "")),
+                new Col("Active residents", String.valueOf(residents)),
+                new Col("Town banks", money(bank)))));
+        b.add(new Rule());
+
+        List<DetailScreen.RefLine> lines = new ArrayList<>(c.towns().size());
+        for (TownyMapMod.CheckupTown t : c.towns()) {
+            lines.add(new DetailScreen.RefLine(new Ref(Kind.TOWN, t.name()), checkupSuffix(t, now)));
+        }
+        b.add(new DetailScreen.RefLineList(c.nation(), lines, true));
+        return new Page(Kind.STATS, "Info Panel", c.nation() + " - riskiest first", b, null, null);
+    }
+
+    /**
+     * "falls in 3d 4h · overclaimed · Capital · 172/180 chunks · 12 res, 3 purging · mayor 2 days ago · 4500g".
+     * Trouble leads: the row is cut from the right when it runs long, and the trouble is the point.
+     */
+    private static String checkupSuffix(TownyMapMod.CheckupTown t, long now) {
+        List<String> parts = new ArrayList<>(7);
+        if (t.fallingSoon(now)) parts.add("falls " + untilText(t.fallAtMs() - now));
+        if (t.overclaimed()) parts.add("overclaimed");
+        if (t.capital()) parts.add("Capital");
+        parts.add(t.chunks() + (t.maxChunks() > 0 ? "/" + t.maxChunks() : "") + " chunks");
+        parts.add(t.residents() + " res" + (t.purging14() > 0 ? ", " + t.purging14() + " purging" : ""));
+        if (t.mayorLastOnlineMs() > 0) parts.add("mayor " + ago(t.mayorLastOnlineMs()));
+        parts.add(money(t.balance()));
+        return String.join(" \u00b7 ", parts);
+    }
+
+    // ── Purges (/respurge) ──────────────────────────────────────────────────
+
+    /** One town or nation's purge block as drawn, rebuilt at most once a minute -- see purgeView. */
+    private record PurgeView(List<TownyMapMod.ResidentPurge> source, long minute, DetailScreen.RefLineList list,
+                             String next, int within7, int within14) {}
+    private static final Map<String, PurgeView> purgeViews = new java.util.concurrent.ConcurrentHashMap<>();
+    private static final long DAY_MS = 24L * 3600 * 1000;
+
+    /**
+     * When each resident is purged -- the new day their last online plus 42 days lands on, after which
+     * they stop counting toward the town's claim limit and the nation's bonus -- soonest first. The
+     * Discord bots' /respurge, on the page of the town or nation it is about.
+     *
+     * <p>Live, because the dates arrive a request or several after the page opens and an entity page is
+     * never rebuilt once shown. Needs an API key: last-online dates exist nowhere else.
+     */
+    private static void addPurges(List<DetailScreen.Block> b, String scope, List<String> residents) {
+        if (residents == null || residents.isEmpty()) return;
+        if (!TownyMapMod.apiKeyState().usable()) return;
+        TownyMapMod.residentPurges(scope, residents);   // start the fetch while the page is being built
+        b.add(new Cols(List.of(
+                Col.live("Next purge", () -> purgeView(scope, residents).next()),
+                Col.live("Within 7 days", () -> countText(purgeView(scope, residents).within7())),
+                Col.live("Within 14 days", () -> countText(purgeView(scope, residents).within14())))));
+        b.add(new DetailScreen.LiveRefLineList(() -> purgeView(scope, residents).list()));
+    }
+
+    private static String countText(int n) {
+        return n < 0 ? "loading..." : String.valueOf(n);
+    }
+
+    /**
+     * The purge block's content, built once per data set per minute. Its suppliers run every frame, and
+     * a big nation is a thousand rows: rebuilt per frame that was a thousand formatted strings sixty
+     * times a second. The minute is part of the key because the countdowns move.
+     */
+    private static PurgeView purgeView(String scope, List<String> residents) {
+        List<TownyMapMod.ResidentPurge> src = TownyMapMod.residentPurges(scope, residents);
+        long now = System.currentTimeMillis();
+        long minute = now / 60_000L;
+        PurgeView v = purgeViews.get(scope);
+        if (v != null && v.source() == src && v.minute() == minute) return v;
+        if (src == null) {
+            v = new PurgeView(null, minute, new DetailScreen.RefLineList("Purges", List.of()),
+                    "loading...", -1, -1);
+        } else {
+            List<DetailScreen.RefLine> lines = new ArrayList<>(src.size());
+            int w7 = 0, w14 = 0;
+            String next = src.isEmpty() ? "\u2014" : null;
+            for (TownyMapMod.ResidentPurge p : src) {
+                long until = p.purgeAtMs() - now;
+                if (until <= 7 * DAY_MS) w7++;
+                if (until <= 14 * DAY_MS) w14++;
+                if (next == null) next = untilText(until) + " (" + p.name() + ")";
+                lines.add(new DetailScreen.RefLine(new Ref(Kind.PLAYER, p.name()),
+                        untilText(until) + " \u00b7 last online " + ago(p.lastOnlineMs())));
+            }
+            v = new PurgeView(src, minute, new DetailScreen.RefLineList("Purges", lines), next, w7, w14);
+        }
+        purgeViews.put(scope, v);
+        return v;
+    }
+
+    /** "in 3d 4h" / "in 5h 12m" / "in 40m", or "due now" once the moment has passed. */
+    private static String untilText(long ms) {
+        if (ms <= 0) return "due now";
+        long mins = ms / 60_000L;
+        long d = mins / (24 * 60), h = (mins / 60) % 24, m = mins % 60;
+        return "in " + (d > 0 ? d + "d " + h + "h" : h > 0 ? h + "h " + m + "m" : m + "m");
+    }
+
     /** How deep the ranked lists go. The panel scrolls, so this is about usefulness, not fitting. */
     private static final int RANK_DEPTH = 100;
 
@@ -622,6 +888,7 @@ public final class DetailPages {
                 "friendly fire", t.hasFriendlyFire()));
 
         addNames(b, "Residents", t.residents(), Kind.PLAYER);
+        addPurges(b, "town:" + t.name().toLowerCase(java.util.Locale.ROOT), t.residents());
         addNames(b, "Trusted", t.trusted(), Kind.PLAYER);
         addNames(b, "Outlawed", t.outlaws(), Kind.PLAYER);
         if (!t.quarters().isEmpty()) b.add(new LineList("Quarters", t.quarters()));
@@ -916,6 +1183,7 @@ public final class DetailPages {
         addNames(b, "Sanctioned", n.sanctioned(), Kind.NATION);
         addNames(b, "Outlaws", n.outlaws(), Kind.PLAYER);
         addNames(b, "Residents", n.residents(), Kind.PLAYER);
+        addPurges(b, "nation:" + n.name().toLowerCase(java.util.Locale.ROOT), n.residents());
         // Blocs sit with the other collapsible lists rather than up in the summary rows.
         addAllianceBlocks(b, n.name());
         addRanks(b, n.occupiedRanks());

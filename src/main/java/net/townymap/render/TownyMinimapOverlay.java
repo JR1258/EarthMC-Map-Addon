@@ -158,6 +158,7 @@ public final class TownyMinimapOverlay {
 
         api.tickMinimapTownMarkers();
         api.tickPlayers();   // keep player dots + the under-minimap list live even when the full map is closed
+        TownyMapMod.tickRuinedTowns();
 
         Minecraft client = Minecraft.getInstance();
         LocalPlayer player = client.player;
@@ -231,7 +232,7 @@ public final class TownyMinimapOverlay {
         // The minimap draws where the player IS, so it asks for that world's claims by name -- the world
         // map may be pinned to the other one, and both are held now.
         String minimapWorld = TownyMapMod.playerWorldResolved();
-        if (api.getTowns(minimapWorld).isEmpty()) {
+        if (api.getRenderTowns(minimapWorld).isEmpty()) {
             lastRenderCanCoverWaypoints = squaremapRendered || config.chunkCounterEnabled;
             if (squaremapRendered) {
                 renderMinimapChunkGrid(ctx, session, config, centerX, centerY, playerX, playerZ,
@@ -286,7 +287,7 @@ public final class TownyMinimapOverlay {
             }
         }
 
-        List<TownData> towns = api.getTowns(minimapWorld);
+        List<TownData> towns = api.getRenderTowns(minimapWorld);
         VisibleRenderData renderData = cachedVisibleRenderData(towns, minChunkX, minChunkZ, chunkWidth, chunkHeight);
         boolean claims = config.minimapTownClaimsEnabled;
         // With claims hidden the overlay no longer paints over waypoints, so it must stop claiming it does.

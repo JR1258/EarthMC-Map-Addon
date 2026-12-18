@@ -30,7 +30,8 @@ public class DetailScreen extends Screen {
     /** A clickable entity reference. */
     public record Ref(Kind kind, String name) {}
 
-    public sealed interface Block permits Cols, Wide, LegacyLine, Chips, Rule, NameList, LineList, RankList, RefLineList {}
+    public sealed interface Block permits Cols, Wide, LegacyLine, Chips, Rule, NameList, LineList, RankList, RefLineList,
+            LiveRefLineList {}
 
     /**
      * One labelled value, optionally a link. {@code live} recomputes the text every frame, which is how
@@ -82,6 +83,12 @@ public class DetailScreen extends Screen {
     public record RefLineList(String title, List<RefLine> lines, boolean ranked) implements Block {
         public RefLineList(String title, List<RefLine> lines) { this(title, lines, false); }
     }
+    /**
+     * A RefLineList built when it is drawn rather than when the page is -- for a list whose data lands
+     * after the page opens, since an entity page is never rebuilt once it is on screen. The supplier runs
+     * every frame, so it must hand back something it has already built (see DetailPages.purgeView).
+     */
+    public record LiveRefLineList(java.util.function.Supplier<RefLineList> source) implements Block {}
 
     /** A page: header plus blocks plus optional external links for the footer. */
     public record Page(Kind kind, String title, String subtitle, List<Block> blocks,
@@ -187,7 +194,8 @@ public class DetailScreen extends Screen {
     private static final int TAB_GAP = 4;
     private static final int TAB_ACTIVE_BG = 0x664FA37A;
     private static final int TAB_HOVER_BG = 0x33FFFFFF;
-    private static final String[] TABS = { "Dashboard", "Statistics" };
+    private static final String[] TABS = { "Dashboard", "Statistics", "Falling", "Checkup" };
+    private static final int CHECKUP_TAB = 3;
     // "Players" is deliberately absent: its leaderboards need a ~600-request sweep of the whole roster
     // for data no index exposes, which was never fast enough to justify. Everything behind it is intact
     // -- DetailPages.stats(2, ...), filtersFor(2), allPlayerStats(), outlawTrustedCounts() -- so putting
@@ -204,13 +212,20 @@ public class DetailScreen extends Screen {
     private int tabTop() { return PANEL_TOP + 20; }
     /** The sub-tab strip only exists on the Statistics tab, so the body starts lower only there. */
     private boolean hasSubTabs() { return page != null && page.kind() == Kind.STATS && activeTab == 1; }
+    /** The Falling tab has an option row of its own and no sub-tabs, so it borrows the filter strip. */
+    private boolean hasFallingChips() { return page != null && page.kind() == Kind.STATS && activeTab == 2; }
     private int subTop() { return tabTop() + TAB_H + 2; }
-    private int filterTop() { return subTop() + TAB_H + 5; }
+    private int filterTop() { return hasSubTabs() ? subTop() + TAB_H + 5 : tabTop() + TAB_H + 5; }
     private int bodyTop() {
-        return PANEL_TOP + 22 + TAB_H + TAB_GAP + (hasSubTabs() ? (TAB_H + 2) + (TAB_H + 7) : 0);
+        return PANEL_TOP + 22 + TAB_H + TAB_GAP
+                + (hasSubTabs() ? (TAB_H + 2) + (TAB_H + 7) : hasFallingChips() ? (TAB_H + 7) : 0);
     }
     /** True when the dashboard's search bar is showing, which reserves a strip at the body's foot. */
-    private boolean hasSearch() { return page != null && page.kind() == Kind.STATS && activeTab == 0; }
+    private boolean hasSearch() {
+        return page != null && page.kind() == Kind.STATS && (activeTab == 0 || activeTab == CHECKUP_TAB);
+    }
+    /** The Checkup tab borrows the dashboard's search box to pick its nation. */
+    private boolean onCheckup() { return page != null && page.kind() == Kind.STATS && activeTab == CHECKUP_TAB; }
     private static final int SEARCH_STRIP = 28;
     private int bodyBottom() {
         return panelBottom - FOOTER_H + 8 - (hasSearch() ? SEARCH_STRIP : 0);
@@ -232,6 +247,35 @@ public class DetailScreen extends Screen {
     private final int[][] searchRects = new int[6][4];
     private int activeSub = 0;
     private int activeFilter = 0;
+    /** The Falling tab's option, apart from activeFilter: the two strips mean different things. */
+    private int fallingFilter = 0;
+    /** The Falling tab's order: 0 soonest, 1 richest, 2 biggest. The second group on the same strip. */
+    private int fallingSort = 0;
+    private int lastFallingSig = -1;
+    /** The nation on the Checkup tab; null until chosen, then your own once your record has loaded. */
+    private String checkupNation = null;
+    private int lastCheckupSig = -1;
+
+    /** checkupNation, falling back to your own nation the first time one is known. */
+    private String checkupNationOrSelf() {
+        if (checkupNation == null) {
+            var self = TownyMapMod.selfPlayer();
+            if (self != null && self.nationName() != null && !self.nationName().isBlank()) {
+                checkupNation = self.nationName();
+            }
+        }
+        return checkupNation;
+    }
+
+    /** A nation chosen in the box: check it, and clear the box for the next one. */
+    private void pickCheckupNation(String name) {
+        checkupNation = name;
+        searchQuery = "";
+        searchFocused = false;
+        searchHits.clear();
+        lastCheckupSig = -1;
+        setPage(DetailPages.checkup(checkupNation));
+    }
 
     /** Result rows to offer at once. Six keeps it a hint, not a second list to scroll. */
     private static final int SEARCH_ROWS = 6;
@@ -268,9 +312,10 @@ public class DetailScreen extends Screen {
 
         List<Cand> found = new ArrayList<>();
         var api = TownyMapMod.getApiClient();
-        if (api != null) for (var t : api.getTowns()) addCand(found, t.name(), q, Kind.TOWN, 0);
+        // On the Checkup tab the box picks a nation, so nations are all it offers.
+        if (api != null && !onCheckup()) for (var t : api.getTowns()) addCand(found, t.name(), q, Kind.TOWN, 0);
         for (var n : TownyMapMod.apiNationIndex()) addCand(found, n.name(), q, Kind.NATION, 1);
-        for (var pl : TownyMapMod.apiPlayerIndex()) addCand(found, pl.name(), q, Kind.PLAYER, 2);
+        if (!onCheckup()) for (var pl : TownyMapMod.apiPlayerIndex()) addCand(found, pl.name(), q, Kind.PLAYER, 2);
 
         found.sort((a, b) -> a.score() != b.score() ? a.score() - b.score() : a.len() - b.len());
         for (int i = 0; i < found.size() && i < SEARCH_ROWS; i++) searchHits.add(found.get(i).ref());
@@ -294,7 +339,8 @@ public class DetailScreen extends Screen {
             ctx.fill(cLeft - 1, fy - 1, cRight + 1, fy + 19, searchFocused ? ACCENT : PANEL_BORDER);
             ctx.fill(cLeft, fy, cRight, fy + 18, 0xFF101216);
             boolean empty = searchQuery.isEmpty();
-            String shown = empty ? "Search towns, nations, players" : searchQuery;
+            String shown = empty ? (onCheckup() ? "Type a nation to check up on" : "Search towns, nations, players")
+                    : searchQuery;
             ctx.text(this.font, this.font.plainSubstrByWidth(shown, cRight - cLeft - 12),
                     cLeft + 6, fy + 5, empty ? 0xFF7A7A7A : 0xFFFFFFFF, false);
             if (searchFocused && (System.currentTimeMillis() / 500) % 2 == 0) {
@@ -342,6 +388,10 @@ public class DetailScreen extends Screen {
             if ((k == org.lwjgl.glfw.GLFW.GLFW_KEY_ENTER || k == org.lwjgl.glfw.GLFW.GLFW_KEY_KP_ENTER)
                     && !searchHits.isEmpty()) {
                 Ref best = searchHits.get(0);
+                if (onCheckup()) {
+                    pickCheckupNation(best.name());
+                    return true;
+                }
                 rememberSearchHit(best);
                 TownyMapMod.openDetail(best.kind(), best.name(), this);
                 return true;
@@ -462,23 +512,27 @@ public class DetailScreen extends Screen {
         }
 
         for (int[] r : filterRects) r[2] = 0;
-        if (hasSubTabs()) {
+        if (hasSubTabs() || hasFallingChips()) {
             // Separator, then the sort options in the same flat style as the strips above it.
-            int sepY = subTop() + TAB_H + 2;
+            int sepY = hasSubTabs() ? subTop() + TAB_H + 2 : tabTop() + TAB_H + 2;
             ctx.fill(cLeft, sepY, right - 10, sepY + 1, 0x553A3D42);
 
-            String[] filters = DetailPages.filtersFor(activeSub);
+            String[] filters = hasSubTabs() ? DetailPages.filtersFor(activeSub) : DetailPages.fallingFilters();
             int fx = cLeft;
             int fy = filterTop();
             for (int i = 0; i < filters.length && i < filterRects.length; i++) {
                 int w = this.font.width(filters[i]) + 10;
-                boolean act = i == activeFilter;
+                boolean act = hasSubTabs() ? i == activeFilter
+                        : i < DetailPages.FALLING_SORT_FIRST ? i == fallingFilter
+                        : i - DetailPages.FALLING_SORT_FIRST == fallingSort;
                 boolean hov = mouseX >= fx && mouseX <= fx + w && mouseY >= fy && mouseY <= fy + TAB_H;
                 if (act || hov) ctx.fill(fx, fy, fx + w, fy + TAB_H, act ? TAB_ACTIVE_BG : TAB_HOVER_BG);
                 ctx.text(this.font, filters[i], fx + 5, fy + 4, act ? 0xFFFFFFFF : MUTED, false);
                 filterRects[i][0] = fx; filterRects[i][1] = fy;
                 filterRects[i][2] = fx + w; filterRects[i][3] = fy + TAB_H;
-                fx += w + TAB_GAP;
+                // A wider gap between the Falling tab's two groups, so which-towns and what-order read
+                // as separate choices rather than one long row of alternatives.
+                fx += w + TAB_GAP + (hasFallingChips() && i == DetailPages.FALLING_SORT_FIRST - 1 ? 12 : 0);
             }
         }
 
@@ -489,12 +543,32 @@ public class DetailScreen extends Screen {
         // Rebuild once when your own data lands. Two things arrive separately -- the player record, then
         // the town record it points at -- so wait for the town too, unless you are townless and it will
         // never come.
-        if (hasSearch() && !dashboardHasSelf) {
+        // The Dashboard's own rebuild -- the search box now shows on Checkup too, and without the tab test
+        // this would swap the checkup for the dashboard the moment your record arrived.
+        if (hasSearch() && activeTab == 0 && !dashboardHasSelf) {
             var self = TownyMapMod.selfPlayer();
             boolean townless = self != null && (self.townName() == null || self.townName().isBlank());
             if (self != null && (townless || TownyMapMod.selfTownFull() != null)) {
                 dashboardHasSelf = true;
                 setPage(DetailPages.dashboard());
+            }
+        }
+        // Rebuild the Checkup tab when its run lands, or when your own nation becomes known to default to.
+        if (onCheckup()) {
+            String nation = checkupNationOrSelf();
+            int sig = TownyMapMod.checkupSignature() * 31 + (nation == null ? 0 : nation.hashCode());
+            if (lastCheckupSig != sig) {
+                lastCheckupSig = sig;
+                setPage(DetailPages.checkup(nation));
+            }
+        }
+        // The Falling tab fills in as the mayors are checked. A rebuild keeps the scroll position, so the
+        // list can grow under you without throwing you back to the top.
+        if (hasFallingChips()) {
+            int sig = TownyMapMod.fallingSignature();
+            if (lastFallingSig != sig) {
+                lastFallingSig = sig;
+                setPage(DetailPages.falling(fallingFilter, fallingSort));
             }
         }
         // Rebuild a Statistics page when its data arrives. Gold, Outlaws and Founded all open before
@@ -612,6 +686,9 @@ public class DetailScreen extends Screen {
             } else if (b instanceof RankList rl) {
                 y = drawCollapsible(ctx, mouseX, mouseY, y, rl.title(), rl.groups().size(), rl);
             } else if (b instanceof RefLineList rll) {
+                y = drawCollapsible(ctx, mouseX, mouseY, y, rll.title(), rll.lines().size(), rll);
+            } else if (b instanceof LiveRefLineList live) {
+                RefLineList rll = live.source().get();
                 y = drawCollapsible(ctx, mouseX, mouseY, y, rll.title(), rll.lines().size(), rll);
             }
         }
@@ -749,6 +826,10 @@ public class DetailScreen extends Screen {
         for (int i = 0; i < searchHits.size() && i < searchRects.length; i++) {
             if (!within(searchRects[i], tabMx, tabMy)) continue;
             Ref ref = searchHits.get(i);
+            if (onCheckup()) {
+                pickCheckupNation(ref.name());
+                return true;
+            }
             rememberSearchHit(ref);
             TownyMapMod.openDetail(ref.kind(), ref.name(), this);
             return true;
@@ -760,6 +841,13 @@ public class DetailScreen extends Screen {
         }
         for (int i = 0; i < filterRects.length; i++) {
             if (!within(filterRects[i], tabMx, tabMy)) continue;
+            if (hasFallingChips()) {
+                // Two groups on one strip: the first ones pick which towns, the rest pick the order.
+                if (i < DetailPages.FALLING_SORT_FIRST) fallingFilter = i;
+                else fallingSort = i - DetailPages.FALLING_SORT_FIRST;
+                setPage(DetailPages.falling(fallingFilter, fallingSort));
+                return true;
+            }
             if (i != activeFilter) {
                 activeFilter = i;
                 setPage(DetailPages.stats(activeSub, activeFilter));
@@ -779,7 +867,14 @@ public class DetailScreen extends Screen {
             if (!within(tabRects[i], tabMx, tabMy)) continue;
             if (i != activeTab) {
                 activeTab = i;
-                setPage(i == 0 ? DetailPages.dashboard() : DetailPages.stats(activeSub, activeFilter));
+                // Each tab's box starts empty: a half-typed town search must not turn into a nation pick.
+                searchQuery = "";
+                searchFocused = false;
+                searchHits.clear();
+                setPage(i == 0 ? DetailPages.dashboard()
+                        : i == 1 ? DetailPages.stats(activeSub, activeFilter)
+                        : i == 2 ? DetailPages.falling(fallingFilter, fallingSort)
+                        : DetailPages.checkup(checkupNationOrSelf()));
             }
             return true;
         }

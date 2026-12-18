@@ -150,6 +150,9 @@ public final class TownSearchOverlay {
     private static int cachedPlayerHistoryCount = -1;
     private static int cachedNationCount = -1;
     private static int cachedNationDetailCount = -1;
+    /** The ruin set the cached results were built from -- ruins arrive on their own ten-minute clock,
+     *  so a query typed before they land must rebuild once they do. */
+    private static int cachedRuinVersion = -1;
     private static List<Result> cachedResults = List.of();
     private static int infoDiscordX, infoDiscordY, infoDiscordW, infoDiscordH;
     private static int infoExpandX, infoExpandY, infoExpandW, infoExpandH;
@@ -187,6 +190,7 @@ public final class TownSearchOverlay {
         tickTextDrag(mc, sw);    // follow a left-drag over the bar (updates the caret/selection)
         tickStackDrag(mc);       // follow a left-drag down the stack's scrollbar
 
+        if (!focused) refreshDynamicFilter(towns, townDetails);
         // Results are needed before layout: the bar widens to fit the longest row, so nothing is ellipsised.
         List<Result> results = focused
                 ? results(towns, players, townDetails, apiPlayers, playerDetails, playerHistory,
@@ -211,6 +215,11 @@ public final class TownSearchOverlay {
         // Cursor comes from the mouse handler rather than a render parameter: threading mouseX/mouseY
         // through this signature would touch every caller for one highlight.
         boolean eh = false;
+        // Clear button, in the bar's own right end, whenever there is something to clear. Laid out before
+        // the hover test below so that one mouse read serves both buttons.
+        clearVisible = !query.isEmpty() || filterActive;
+        clearX1 = x + W - ROW_HEIGHT; clearY1 = y; clearX2 = x + W; clearY2 = y + ROW_HEIGHT;
+        boolean ch = false;
         net.minecraft.client.Minecraft hmc = net.minecraft.client.Minecraft.getInstance();
         if (hmc != null && hmc.getWindow() != null && hmc.getWindow().getScreenWidth() > 0) {
             double hmx = hmc.mouseHandler.xpos() * hmc.getWindow().getGuiScaledWidth()
@@ -218,6 +227,7 @@ public final class TownSearchOverlay {
             double hmy = hmc.mouseHandler.ypos() * hmc.getWindow().getGuiScaledHeight()
                     / (double) hmc.getWindow().getScreenHeight();
             eh = hmx >= ex && hmx <= expandX2 && hmy >= y && hmy <= expandY2;
+            ch = clearVisible && hmx >= clearX1 && hmx <= clearX2 && hmy >= clearY1 && hmy <= clearY2;
         }
         ctx.fill(ex - 1, y - 1, expandX2 + 1, expandY2 + 1, eh ? ACTIVE_BORDER : border);
         ctx.fill(ex, y, expandX2, expandY2, eh ? 0xFF2A2E33 : BG);
@@ -247,6 +257,17 @@ public final class TownSearchOverlay {
         if (focused && (System.currentTimeMillis() / 500) % 2 == 0) {   // blinking caret, only as tall as the text
             int cx = textLeft + tr.width(query.substring(0, Math.min(caret, query.length())));
             ctx.fill(cx, y + 5, cx + 1, y + 4 + tr.lineHeight, 0xFFFFFFFF);
+        }
+        if (clearVisible) {
+            // Its own cell, darker than the bar, drawn over any text long enough to run this far. An X of
+            // single pixels, like the expand glyph beside it, so it is the same on every branch.
+            ctx.fill(clearX1, clearY1, clearX2, clearY2, BG);
+            int cc = ch ? 0xFFFFFFFF : 0xFF9A9A9A;
+            int gx = clearX1 + 6, gy = clearY1 + 6, n = ROW_HEIGHT - 12;
+            for (int i = 0; i < n; i++) {
+                ctx.fill(gx + i, gy + i, gx + i + 1, gy + i + 1, cc);
+                ctx.fill(gx + n - 1 - i, gy + i, gx + n - i, gy + i + 1, cc);
+            }
         }
         renderFavorites(ctx, tr, favoritesX(x), y, sw, towns, favoriteTowns);
 
@@ -319,6 +340,11 @@ public final class TownSearchOverlay {
         if (UiScale.active()) {
             barMx = UiScale.unscale(mouseX, x + panelWidth / 2.0); barMy = UiScale.unscale(mouseY, y + ROW_HEIGHT / 2.0);
             infoMx = UiScale.unscale(mouseX, infoAnchorX);    infoMy = UiScale.unscale(mouseY, infoAnchorY);
+        }
+        // First, ahead of the bar's own click handling, which would otherwise take it as a caret move.
+        if (clearVisible && inside(barMx, barMy, clearX1, clearY1, clearX2 - clearX1, clearY2 - clearY1)) {
+            reset();   // query, filter, selection and focus -- the whole search, gone in one click
+            return ClickResult.consumedResult();
         }
         ClickResult favoriteClick = favoriteClick(barMx, barMy, favoritesX(x), y, towns, favoriteTowns);
         if (favoriteClick.consumed()) return favoriteClick;
@@ -702,7 +728,13 @@ public final class TownSearchOverlay {
                                         List<EarthMcNationData> apiNations,
                                         Map<String, EarthMcNationData> nationDetails) {
         String needle = query.trim().toLowerCase(Locale.ROOT);
-        if (needle.isEmpty()) return List.of();
+        if (needle.isEmpty()) {
+            // An emptied bar ends the filter it held. Returning without saying so is what left a cleared
+            // n:egypt on the map -- and because clicking away deliberately keeps an ACTIVE filter, no
+            // click could clear it afterwards either: the only way out was to search for something else.
+            if (filterActive || activeFilters != null) clearFilterHighlight();
+            return List.of();
+        }
 
         // While Planning waits for a nation the bar is a nation picker: no archive shortcut, no other types.
         boolean planningPick = PlanningOverlay.isActive() && !PlanningOverlay.hasNation();
@@ -719,6 +751,8 @@ public final class TownSearchOverlay {
         // A dd/mm/yyyy query is an archive request: load the Wayback snapshot nearest that date.
         int archiveDate = parseArchiveDate(query.trim());
         if (archiveDate > 0) {
+            // Not a filter either, so whatever filter came before it goes -- same reason as the empty bar.
+            if (filterActive || activeFilters != null) clearFilterHighlight();
             return List.of(new Result("View archive: " + archiveDateLabel(archiveDate),
                     null, 0, "archive", String.valueOf(archiveDate)));
         }
@@ -726,7 +760,11 @@ public final class TownSearchOverlay {
         // rather than by name. Everything it needs is already parsed from the squaremap markers, so filtering
         // all 5,600 towns costs nothing extra.
         Filters filters = Filters.parse(query);
-        if (filters != null) return filterTowns(towns, filters);
+        if (filters != null) {
+            if (activeFilters == null || !filters.equals(activeFilters)) setActiveFilters(filters);
+            return filterTowns(towns, filters, townDetails);
+        }
+        if (activeFilters != null) setActiveFilters(null);
         publishFilterMatches(false, java.util.Set.of());
 
         if (needle.equals(cachedNeedle)
@@ -737,7 +775,8 @@ public final class TownSearchOverlay {
                 && cachedPlayerDetailCount == playerDetails.size()
                 && cachedPlayerHistoryCount == playerHistory.size()
                 && cachedNationCount == apiNations.size()
-                && cachedNationDetailCount == nationDetails.size()) {
+                && cachedNationDetailCount == nationDetails.size()
+                && cachedRuinVersion == net.townymap.api.RuinedTownTracker.version()) {
             return cachedResults;
         }
 
@@ -773,6 +812,21 @@ public final class TownSearchOverlay {
         }
         townMatches.sort(byScore);
         if (townMatches.size() > MAX_PER_TYPE) townMatches.subList(MAX_PER_TYPE, townMatches.size()).clear();
+
+        // ── Ruins ────────────────────────────────────────────────────────────
+        // Towns standing in ruin: gone from EarthMC's map, still drawn on ours (RuinedTownTracker). Read
+        // from the tracker rather than passed in with `towns`, which is the live list and stays that way
+        // -- the town card, history and property filters all assume a town has a living mayor. Their own
+        // type, so choosing one jumps and flashes the outline instead of opening a live town's popup.
+        int ruinVersion = net.townymap.api.RuinedTownTracker.version();
+        ArrayList<Result> ruinMatches = new ArrayList<>();
+        for (TownData ruin : net.townymap.api.RuinedTownTracker.ruinedFor(TownyMapMod.activeWorldKey())) {
+            if (!ruin.name().toLowerCase(Locale.ROOT).contains(needle)) continue;
+            ruinMatches.add(new Result(ruinLabel(ruin), MapJumpTarget.ofTown(ruin),
+                    score(ruin.name(), needle), "ruin", ruin.name()));
+        }
+        ruinMatches.sort(byScore);
+        if (ruinMatches.size() > MAX_PER_TYPE) ruinMatches.subList(MAX_PER_TYPE, ruinMatches.size()).clear();
 
         // ── Nations ──────────────────────────────────────────────────────────
         ArrayList<Result> nationMatches = new ArrayList<>();
@@ -848,11 +902,13 @@ public final class TownSearchOverlay {
         if (playerMatches.size() > MAX_PER_TYPE) playerMatches.subList(MAX_PER_TYPE, playerMatches.size()).clear();
 
         // ── Combine: interleave by rank so each type gets fair representation ─
-        ArrayList<Result> combined = new ArrayList<>(townMatches.size() + nationMatches.size() + playerMatches.size());
-        int ti = 0, ni = 0, pi = 0;
+        ArrayList<Result> combined = new ArrayList<>(townMatches.size() + ruinMatches.size()
+                + nationMatches.size() + playerMatches.size());
+        int ti = 0, ri = 0, ni = 0, pi = 0;
         while (combined.size() < MAX_RESULTS) {
             boolean added = false;
             if (ti < townMatches.size())   { combined.add(townMatches.get(ti++));   added = true; }
+            if (combined.size() < MAX_RESULTS && ri < ruinMatches.size())    { combined.add(ruinMatches.get(ri++));    added = true; }
             if (combined.size() < MAX_RESULTS && ni < nationMatches.size())  { combined.add(nationMatches.get(ni++));  added = true; }
             if (combined.size() < MAX_RESULTS && pi < playerMatches.size())  { combined.add(playerMatches.get(pi++));  added = true; }
             if (!added) break;
@@ -867,8 +923,15 @@ public final class TownSearchOverlay {
         cachedPlayerHistoryCount = playerHistory.size();
         cachedNationCount = apiNations.size();
         cachedNationDetailCount = nationDetails.size();
+        cachedRuinVersion = ruinVersion;
         cachedResults = result;
         return result;
+    }
+
+    /** "Ruin: Mochizuki (fell 14h ago)" -- how long ago is what tells you whether it is still claimable. */
+    private static String ruinLabel(TownData ruin) {
+        String fell = net.townymap.api.RuinedTownTracker.fellAgo(ruin.key());
+        return fell.isEmpty() ? "Ruin: " + ruin.name() : "Ruin: " + ruin.name() + " (" + fell + ")";
     }
 
     /** Public so external data loads (e.g. the alliance roster) can force the result labels to rebuild. */
@@ -980,6 +1043,14 @@ public final class TownSearchOverlay {
             selAnchor = -1;
             invalidateResults();
             TownyMapMod.enterArchive(Integer.parseInt(result.name()));
+            return;
+        }
+        if ("ruin".equals(result.type())) {
+            // The jump and the flash ARE the answer: the caller frames the outline from result.target().
+            // Kept out of the history on purpose -- a ruin is deleted within days, so a recent entry
+            // would soon point at nothing, and the history's reopen path only knows living towns.
+            clearSelection();
+            TownInfoOverlay.dismiss();
             return;
         }
         // Everything past the archive branch is somewhere you can go back to, so it joins the history
@@ -1723,6 +1794,9 @@ public final class TownSearchOverlay {
     }
 
     private static int expandX1, expandY1, expandX2, expandY2;
+    /** The clear button's cell, laid out each frame; only clickable while it is drawn. */
+    private static int clearX1, clearY1, clearX2, clearY2;
+    private static boolean clearVisible = false;
 
     /** True if the click landed on the expand button; the caller opens the info panel. */
     public static boolean isExpandClick(double mx, double my) {
@@ -2015,7 +2089,8 @@ public final class TownSearchOverlay {
      * parsed out of the town popup — so a filter never triggers an API call, however many towns it scans.
      */
     private record Filters(boolean nationless, List<String> nations,
-                           List<int[]> residents, List<int[]> chunks, String text) {
+                           List<int[]> residents, List<int[]> chunks, String text,
+                           List<String> modes) {
 
         // "residents>30", and "residents>30,<60" for a range — each comma-separated clause must hold.
         // "residents>30" or the short "r>30" / "r:>30"; chunks keeps its full name.
@@ -2033,12 +2108,24 @@ public final class TownSearchOverlay {
             List<String> nations = new ArrayList<>();
             List<int[]> residents = new ArrayList<>();
             List<int[]> chunks = new ArrayList<>();
+            List<String> modes = new ArrayList<>();
             StringBuilder text = new StringBuilder();
             boolean any = false;
 
             for (String tok : raw.trim().split("\\s+")) {
                 String low = tok.toLowerCase(Locale.ROOT);
                 if (low.equals("nationless")) { nationless = true; any = true; continue; }
+                // m:ruins, m:public,open -- the towns a map mode would light up, as a filter. A comma list
+                // passes on ANY of its modes, the way nation:a,b does. Consumed even while incomplete
+                // ("m:" mid-typing), so it never leaks into the name text and empties the results.
+                if (low.startsWith("m:") || low.startsWith("mode:") || low.startsWith("mapmode:")) {
+                    for (String v : low.substring(low.indexOf(':') + 1).split(",")) {
+                        String k = modeKeyword(v.trim());
+                        if (k != null && !modes.contains(k)) modes.add(k);
+                    }
+                    if (!modes.isEmpty()) any = true;
+                    continue;
+                }
                 if (low.startsWith("nation:") || low.startsWith("nations:") || low.startsWith("n:")) {
                     String list = tok.substring(tok.indexOf(':') + 1);
                     for (String n : list.split(",")) {          // nation:germany,france,egypt
@@ -2065,7 +2152,32 @@ public final class TownSearchOverlay {
                 text.append(low);
             }
             return any ? new Filters(nationless, List.copyOf(nations), List.copyOf(residents),
-                    List.copyOf(chunks), text.toString()) : null;
+                    List.copyOf(chunks), text.toString(), List.copyOf(modes)) : null;
+        }
+
+        /**
+         * The map modes a filter can name. Only the ones that are a property OF a town: Planning and
+         * Ice Highways draw things on the map rather than picking towns out, so there is nothing for
+         * m:planning to select.
+         */
+        static String modeKeyword(String v) {
+            return switch (v) {
+                case "ruins", "ruin", "ruined" -> "ruins";
+                case "public" -> "public";
+                case "open" -> "open";
+                case "overclaim", "overclaimed", "oc" -> "overclaim";
+                case "meganations", "meganation", "mega" -> "meganations";
+                case "alliances", "alliance" -> "alliances";
+                default -> null;
+            };
+        }
+
+        /** Whether any m: mode reads a town card (public/open/overclaim) -- those load as you pan. */
+        boolean needsTownCards() {
+            for (String m : modes) {
+                if (m.equals("public") || m.equals("open") || m.equals("overclaim")) return true;
+            }
+            return false;
         }
 
         private static int opOf(String op) {
@@ -2110,6 +2222,40 @@ public final class TownSearchOverlay {
     /** Bumps whenever the filter or its matches change, so the map's recolour memo rebuilds. */
     public static int filterVersion() { return filterVersion; }
 
+    /** The filter currently on the map, kept so the m: kinds can be re-run with the bar closed. */
+    private static volatile Filters activeFilters = null;
+    private static long activeFilterInputs = 0L;
+
+    private static void setActiveFilters(Filters f) {
+        activeFilters = f;
+        activeFilterInputs = 0L;
+        // m:ruins needs the ruin layer running even if its toggle is off -- the same as the Ruins mode.
+        net.townymap.api.RuinedTownTracker.setRequestedBySearch(f != null && f.modes().contains("ruins"));
+    }
+
+    /** Whether the active filter reads town cards, so the map must keep fetching them for what is in view. */
+    public static boolean filterNeedsTownDetails() {
+        Filters f = activeFilters;
+        return filterActive && f != null && f.needsTownCards();
+    }
+
+    /**
+     * Re-runs an m: filter while the bar is closed, when what it reads has moved.
+     *
+     * <p>A plain filter never changes its answer, so the matches it published stand. An m: filter reads
+     * town cards that load as you pan, ruins that arrive on their own clock and the alliance roster, so
+     * with the bar closed it would otherwise freeze on whatever was known the moment you clicked away.
+     */
+    private static void refreshDynamicFilter(List<TownData> towns, Map<String, TownPopupData> townDetails) {
+        Filters f = activeFilters;
+        if (f == null || !filterActive || f.modes().isEmpty()) return;
+        long inputs = 31L * (31L * (31L * System.identityHashCode(towns) + townDetails.size())
+                + net.townymap.api.RuinedTownTracker.version()) + TownyMapMod.allianceDataVersion();
+        if (inputs == activeFilterInputs) return;
+        activeFilterInputs = inputs;
+        filterTowns(towns, f, townDetails);
+    }
+
     /** Closes the dropdown but keeps the query and the map dimming, so a filter survives panning. */
     public static void unfocusKeepingFilter() {
         focused = false;
@@ -2120,6 +2266,7 @@ public final class TownSearchOverlay {
 
     /** Drops the filter highlight — called whenever the bar is cleared or dismissed. */
     public static void clearFilterHighlight() {
+        setActiveFilters(null);
         publishFilterMatches(false, java.util.Set.of());
     }
 
@@ -2131,7 +2278,8 @@ public final class TownSearchOverlay {
     }
 
     /** Runs a property filter over every town, biggest first, labelling each hit with why it matched. */
-    private static List<Result> filterTowns(List<TownData> towns, Filters f) {
+    private static List<Result> filterTowns(List<TownData> towns, Filters f,
+                                            Map<String, TownPopupData> townDetails) {
         record Hit(Result result, int sortKey) {}
         List<Hit> hits = new ArrayList<>();
         java.util.Set<String> matched = new java.util.HashSet<>();
@@ -2156,8 +2304,16 @@ public final class TownSearchOverlay {
             int chunks = town.approximateChunks();
             if (!f.chunks().isEmpty() && !Filters.passes(chunks, f.chunks())) continue;
 
+            String modeHit = null;
+            if (!f.modes().isEmpty()) {
+                modeHit = modeMatch(f.modes(), key, nation, townDetails);
+                if (modeHit == null) continue;
+            }
+
             StringBuilder detail = new StringBuilder();
+            if (modeHit != null) detail.append(modeHit);
             if (residents >= 0) {
+                if (!detail.isEmpty()) detail.append(", ");
                 detail.append(residents).append(residents == 1 ? " resident" : " residents");
             }
             if (!f.chunks().isEmpty()) {
@@ -2177,7 +2333,23 @@ public final class TownSearchOverlay {
                     !f.chunks().isEmpty() ? chunks : Math.max(residents, 0)));
         }
 
-        // The map dims everything that didn't match — all of them, not just the ones that fit the list.
+        // m:ruins. Ruins are not in `towns` -- that is the live map -- so they are walked separately, and
+        // only when asked for: a plain "nationless" means living towns, though every ruin is nationless.
+        // A ruin has no nation and no residents, so it can pass only the terms a ruin can satisfy.
+        if (f.modes().contains("ruins") && f.nations().isEmpty() && f.residents().isEmpty()) {
+            for (TownData ruin : net.townymap.api.RuinedTownTracker.ruinedFor(TownyMapMod.activeWorldKey())) {
+                if (!f.text().isEmpty() && !ruin.name().toLowerCase(Locale.ROOT).contains(f.text())) continue;
+                int chunks = ruin.approximateChunks();
+                if (!f.chunks().isEmpty() && !Filters.passes(chunks, f.chunks())) continue;
+                String fell = net.townymap.api.RuinedTownTracker.fellAgo(ruin.key());
+                matched.add(ruin.key());
+                hits.add(new Hit(new Result("Ruin: " + ruin.name() + "  (" + chunks + " chunks"
+                        + (fell.isEmpty() ? "" : ", " + fell) + ")",
+                        MapJumpTarget.ofTown(ruin), 0, "ruin", ruin.name()), chunks));
+            }
+        }
+
+        // The map hides everything that didn't match -- all of them, not just the ones that fit the list.
         publishFilterMatches(true, java.util.Set.copyOf(matched));
 
         // Biggest first — when you filter by a number, the extremes are what you were looking for.
@@ -2189,6 +2361,28 @@ public final class TownSearchOverlay {
             out.add(h.result());
         }
         return out;
+    }
+
+    /**
+     * Which of the m: modes this living town satisfies, or null for none. Each reads exactly what its
+     * map mode reads, so m:open lists the towns the Open mode lights up and nothing else -- including
+     * waiting on the same town cards, which is why a card not yet loaded is simply not a match yet.
+     */
+    private static String modeMatch(List<String> modes, String key, String nation,
+                                    Map<String, TownPopupData> townDetails) {
+        TownPopupData d = townDetails.get(key);
+        for (String m : modes) {
+            boolean hit = switch (m) {
+                case "public" -> d != null && d.canOutsidersSpawn();
+                case "open" -> d != null && d.isOpen();
+                case "overclaim" -> d != null && d.isOverClaimed();
+                case "meganations" -> TownyMapMod.allianceColorsForNation(nation, true) != null;
+                case "alliances" -> TownyMapMod.allianceColorsForNation(nation, false) != null;
+                default -> false;   // "ruins" never matches a living town; the ruins are walked apart
+            };
+            if (hit) return m;
+        }
+        return null;
     }
 
     /** A clickable name span in the info panel: bounds + what to search for. */

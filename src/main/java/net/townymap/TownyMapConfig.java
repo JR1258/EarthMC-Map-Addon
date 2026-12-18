@@ -241,6 +241,16 @@ public class TownyMapConfig {
     /** Keep showing players at their last-seen spot (in red) after they drop off the live feed. */
     public boolean playerLastSeen = true;
 
+    /**
+     * Keep towns that have fallen into ruin on the map for as long as they could still be reclaimed: in
+     * the map-mode colour on the world map, grey on the minimap.
+     *
+     * <p>EarthMC's map drops a ruined town the instant it falls, but the API still has it, outline
+     * included, until the server deletes it. Read from there every ten minutes while a map is drawing,
+     * held in memory only, and needs an API key; see {@link net.townymap.api.RuinedTownTracker}.
+     */
+    public boolean ruinedTownsEnabled = true;
+
     // ── Refresh intervals ────────────────────────────────────────────────────
     public int refreshTownsSecs   = 60;
     // Superseded: live player positions now refresh at a fixed ~1s (SquaremapApiClient.PLAYER_REFRESH_MS),
@@ -421,8 +431,9 @@ public class TownyMapConfig {
             changed = true;
         }
         // Was > 5, which silently reset Planning (6) to None on every load -- the cycle has offered it
-        // since planning mode was added, so it never survived a restart. 7 is Ice Highways.
-        if (townStatusOverlayMode < 0 || townStatusOverlayMode > 7) {
+        // since planning mode was added, so it never survived a restart. 7 is Ice Highways, 8 Ruins --
+        // and this clamp must move with every new mode, or the new one resets to None on each load.
+        if (townStatusOverlayMode < 0 || townStatusOverlayMode > 8) {
             townStatusOverlayMode = 0;
             changed = true;
         }

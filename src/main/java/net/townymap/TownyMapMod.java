@@ -746,7 +746,10 @@ public class TownyMapMod implements ClientModInitializer {
     /** Map mode that draws the ice highway network. Unlike 1-5 it recolours nothing: it is a layer over
      *  the towns, not a way of colouring them, which is why nothing else in here tests for it. */
     public static final int ICE_HIGHWAYS_MODE = 7;
-    private static final int[] STATUS_MODES = {0, 1, 2, 3, 4, 5, 6, 7};   // 6 = Planning, 7 = Ice Highways
+    /** Map mode that singles out towns in ruin: they take the map-mode colour, every living town goes
+     *  dark. See RuinedTownTracker for where the ruins come from. */
+    public static final int RUINED_MODE = 8;
+    private static final int[] STATUS_MODES = {0, 1, 2, 3, 4, 5, 6, 7, 8};   // 6 Planning, 7 Ice Highways, 8 Ruins
 
     /** Advance the map-mode value to the next/previous selectable mode, skipping disabled ones. */
     public static int nextStatusMode(int current, boolean backward) {
@@ -778,6 +781,7 @@ public class TownyMapMod implements ClientModInitializer {
             case 3 -> "Open";
             case 4 -> "Meganations";
             case 5 -> "Alliances";
+            case 8 -> "Ruins";
             default -> "None";
         };
     }
@@ -1372,6 +1376,25 @@ public class TownyMapMod implements ClientModInitializer {
 
     private static final AtomicBoolean worldMapWaypointsErrorLogged = new AtomicBoolean(false);
 
+    /**
+     * Whether a search filter has taken this town off the map. Such a town answers neither the hover
+     * nor a right-click: a card for something you cannot see would point at empty ground, and a
+     * right-click there should open Xaero's menu, as it does on any other bare ground.
+     */
+    private static boolean hiddenByFilter(TownData town) {
+        // By what is drawn, not by the filter setting -- see WorldMapRenderer.showingFilter.
+        return town != null && renderer != null && renderer.hiddenByShownFilter(town.key());
+    }
+
+    /**
+     * Keeps the ruined-town layer current. Called from the world map and minimap render paths, so the
+     * two requests it costs every ten minutes are only ever spent while a map is actually drawing.
+     */
+    public static void tickRuinedTowns() {
+        if (apiClient == null || earthMcApi == null || !isActiveOnCurrentServer()) return;
+        net.townymap.api.RuinedTownTracker.maybeRefresh(earthMcApi, apiClient);
+    }
+
     public static void renderOnWorldMap(GuiGraphicsExtractor ctx,
                                         double cameraX, double cameraZ,
                                         double scale, int screenW, int screenH) {
@@ -1384,6 +1407,7 @@ public class TownyMapMod implements ClientModInitializer {
             requestVisibleTownDetails(cameraX, cameraZ, scale, screenW, screenH);
             requestVisiblePlayerDetails(cameraX, cameraZ, scale, screenW, screenH);
             ensureAllianceData();   // keep the alliance/meganation data warm for the map modes, town menus & search
+            tickRuinedTowns();
             renderer.render(ctx, cameraX, cameraZ, scale, screenW, screenH,
                     townDetailsCache, playerDetailsCache, activeNationDetails());
             if (config.customOverlaysEnabled) {
@@ -1404,6 +1428,9 @@ public class TownyMapMod implements ClientModInitializer {
     public static void renderWorldMapLatePass(GuiGraphicsExtractor ctx, double cameraX, double cameraZ,
                                              double scale, int screenW, int screenH) {
         if (!isActiveOnCurrentServer() || renderer == null || config == null) return;
+        // Ruins first, so the join-range zone and the player dots sit over them. Their own call, not part
+        // of the players layer: that one is skipped whenever player dots are switched off.
+        renderer.renderRuinsLayer(ctx, cameraX, cameraZ, scale, screenW, screenH);
         // Join-range zone for the selected nation, under the player dots.
         if (config.nationRangeEnabled) {
             // Planning always shows its own nation's zone — that's the whole point of the mode — otherwise
@@ -1440,7 +1467,10 @@ public class TownyMapMod implements ClientModInitializer {
         if (target == null || config == null || !config.searchFlash) return;
         // Only claims flash. A player's jump answers with its zoom; there is no border to take over, and
         // a marker invented for one was just a second thing to look at.
-        net.townymap.render.SearchFlash.arm(target.highlightTowns(), currentTowns());
+        // The drawing list, not the live one: a ruin found in the search is drawn but not live, and
+        // resolved against currentTowns() it would jump to the right place and then never flash.
+        net.townymap.render.SearchFlash.arm(target.highlightTowns(),
+                apiClient == null ? List.of() : apiClient.getRenderTowns());
     }
 
     /**
@@ -3317,6 +3347,15 @@ public class TownyMapMod implements ClientModInitializer {
         if (config != null && config.chunkCounterEnabled) return;
         if (apiClient != null && config != null && config.townsEnabled) {
             TownData town = TownHoverOverlay.townAt(worldX, worldZ, apiClient.getTowns());
+            if (hiddenByFilter(town)) town = null;
+            // Then the ruins, drawn under the living claims -- the same order right-click uses, so the
+            // card that hovers is the one a right-click opens. A plain scan of a few dozen outlines,
+            // kept off the shared index for the reason townAtUnindexed gives.
+            if (town == null && !isArchiveMode()) {
+                town = TownHoverOverlay.townAtUnindexed(worldX, worldZ,
+                        net.townymap.api.RuinedTownTracker.ruinedFor(activeWorldKey()));
+                if (hiddenByFilter(town)) town = null;
+            }
             if (town == null) return;
 
             String key = townKey(town.name());
@@ -3859,10 +3898,27 @@ public class TownyMapMod implements ClientModInitializer {
         if (earthMcApi == null) return false;
         TownData clickedTown = apiClient == null ? null
                 : TownHoverOverlay.townAt(worldX, worldZ, apiClient.getTowns());
+        if (hiddenByFilter(clickedTown)) clickedTown = null;
+        // Then the ruins. They are drawn UNDER the living claims, so a ruin is only reached where no
+        // living town is -- the click lands on whatever is visibly on top. Not in archive mode: a
+        // snapshot is a moment in the past and draws no ruins, so there is nothing there to click.
+        // The API still holds a ruined town's full record, so the card below needs no special path.
+        if (clickedTown == null && apiClient != null && !isArchiveMode()) {
+            clickedTown = TownHoverOverlay.townAtUnindexed(worldX, worldZ,
+                    net.townymap.api.RuinedTownTracker.ruinedFor(activeWorldKey()));
+            if (hiddenByFilter(clickedTown)) clickedTown = null;
+        }
         // Unclaimed ground goes to Xaero unless the player has asked for the old behaviour back.
         if (clickedTown == null && (config == null || !config.wildernessTownInfo)) return false;
         armedMapDismiss = false;
-        TownSearchOverlay.reset();   // right-clicking a new town clears any active search bar/result
+        // A filter is a view of the map, as the click-away rule already says: right-clicking one of its
+        // towns to read the card must not throw the filter away and bring every other town back. Only a
+        // plain search -- a lookup, not a view -- is cleared.
+        if (TownSearchOverlay.isFilterActive()) {
+            TownSearchOverlay.unfocusKeepingFilter();
+        } else {
+            TownSearchOverlay.reset();   // right-clicking a new town clears any active search bar/result
+        }
         String fallbackKey = clickedTown == null ? "" : townKey(clickedTown.name());
         TownPopupData cached = clickedTown == null ? null : townDetailsCache.get(fallbackKey);
         // The map can always build a card for a claimed town. Whether to SHOW it before the API has
@@ -4185,7 +4241,10 @@ public class TownyMapMod implements ClientModInitializer {
             if (data != TownPopupData.WILDERNESS) data = withMapTotals(townKey(data.townName()), data);
             // Don't persist archived popups into the live (disk-backed) details cache — that would leak
             // historical data into the live map on the next session.
-            if (data != TownPopupData.WILDERNESS && !isArchiveMode() && !data.mapOnly()) {
+            // Nor a ruin's: the ruin layer keeps nothing on disk, by request, and this cache is. A ruin
+            // is also gone within days, so a cached card would only outlive the town it describes.
+            if (data != TownPopupData.WILDERNESS && !isArchiveMode() && !data.mapOnly()
+                    && !net.townymap.api.RuinedTownTracker.isRuin(WORLD_OVERWORLD, townKey(data.townName()))) {
                 cacheTownDetails(townKey(data.townName()), data);
                 scheduleTownDetailsCacheSave();
             }
@@ -4754,6 +4813,348 @@ public class TownyMapMod implements ClientModInitializer {
         return townRanks.size() * 31 + richNations.size() * 7 + allPlayers.size();
     }
 
+    // ── Falling towns ─────────────────────────────────────────────────────────
+
+    /**
+     * A town whose mayor's 42-day mark lands inside the Falling tab's window.
+     *
+     * <p>A town falls into ruin at the first new day after its MAYOR has been offline 42 days, whatever
+     * its other residents are doing -- the rule the community bots use, and the one the ruins we watched
+     * obey (Crna_Gora fell with another resident still on its roll). EarthMC's own docs describe an older
+     * whole-town rule, from before ruins existed.
+     */
+    public record FallingTown(String name, String nation, String mayor, long fallAtMs, boolean open,
+                              boolean capital, int residents, int chunks, double balance) {
+        /** Open, and nobody active but the mayor: join it now, and when it falls you are who is left to
+         *  inherit or reclaim it. The Plutonium bot's definition, measured inside our window. */
+        public boolean snipeable() { return open && residents <= 1; }
+    }
+
+    private static final long FALLING_WINDOW_MS = 14L * 24 * 3600 * 1000;
+    private static final long FALLING_REFRESH_MS = 15L * 60 * 1000;
+    /** ~90 batches a minute: half the API's 180/min, leaving the rest of the mod its share. */
+    private static final long FALLING_BATCH_SPACING_MS = 650L;
+    private static volatile List<FallingTown> fallingTowns = List.of();
+    private static volatile boolean fallingRunning = false;
+    private static volatile long fallingStartedMs = 0L;
+    private static volatile int fallingChecked = 0;
+    private static volatile int fallingTotal = 0;
+    private static final java.util.concurrent.atomic.AtomicInteger fallingVersion =
+            new java.util.concurrent.atomic.AtomicInteger();
+
+    /**
+     * Towns falling within the next two weeks, soonest first.
+     *
+     * <p>Two stages, both on demand -- only the Falling tab calls this. First the town sweep the
+     * leaderboards already use, which now carries each town's mayor. Then each mayor's last-online date,
+     * a hundred at a time and paced, about 60 batches for the whole server. Both are cached, so reopening
+     * the tab inside 15 minutes costs nothing.
+     */
+    public static List<FallingTown> fallingTowns() {
+        if (earthMcApi == null || !earthMcApi.keyState().usable()) return List.of();
+        java.util.Map<String, net.townymap.api.EarthMcApiClient.TownRank> ranks = townRanks();
+        if (ranks.isEmpty()) return fallingTowns;   // the town sweep is still running
+        long now = System.currentTimeMillis();
+        if (!fallingRunning && now - fallingStartedMs >= FALLING_REFRESH_MS) startFallingSweep(ranks, now);
+        return fallingTowns;
+    }
+
+    /** True once a complete pass has landed -- until then the list is partial and says so. */
+    public static boolean fallingComplete() { return !fallingRunning && fallingStartedMs > 0; }
+    public static int fallingChecked() { return fallingChecked; }
+    public static int fallingTotal() { return fallingTotal; }
+
+    /** Changes whenever the Falling tab has something new to show; read without starting any sweep. */
+    public static int fallingSignature() {
+        return fallingVersion.get() * 31 + townRanks.size() * 7 + (fallingRunning ? 1 : 0);
+    }
+
+    private static void startFallingSweep(java.util.Map<String, net.townymap.api.EarthMcApiClient.TownRank> ranks,
+                                          long now) {
+        java.util.Map<String, net.townymap.api.EarthMcApiClient.TownRank> byMayor = new java.util.HashMap<>();
+        for (var r : ranks.values()) {
+            if (r.mayorUuid() != null && !r.mayorUuid().isBlank()) byMayor.put(r.mayorUuid(), r);
+        }
+        // Stamped on the attempt, before anything can bail out: this is called from a page that rebuilds
+        // every frame, so an early return without it would re-scan every town 60 times a second.
+        fallingStartedMs = now;
+        if (byMayor.isEmpty()) {
+            // The sweep landed but carried no mayors -- the API changed the field, most likely. Say so once
+            // per refresh window rather than leaving the tab on "reading every town..." with no reason.
+            LOGGER.warn("[TownyMap] Falling: the town sweep returned no mayors, so nothing can be checked.");
+            publishFalling(List.of());
+            return;
+        }
+        fallingRunning = true;
+        List<String> ids = new ArrayList<>(byMayor.keySet());
+        fallingTotal = ids.size();
+        fallingChecked = 0;
+        // The first pass fills the list in as it goes; a refresh swaps in only when complete, so the
+        // list on screen never shrinks to a half-checked one while you are reading it.
+        boolean progressive = fallingTowns.isEmpty();
+        Thread worker = new Thread(() -> {
+            List<FallingTown> found = new ArrayList<>();
+            try {
+                for (int i = 0; i < ids.size(); i += 100) {
+                    List<String> batch = new ArrayList<>(ids.subList(i, Math.min(ids.size(), i + 100)));
+                    java.util.Map<String, Long> dates = pacedRemovalDates(batch);
+                    long at = System.currentTimeMillis();
+                    for (String id : batch) {
+                        Long removal = dates.get(id);
+                        if (removal == null) continue;
+                        long fallAt = net.townymap.api.EarthMcApiClient.newDayAfter(removal);
+                        long until = fallAt - at;
+                        if (until <= 0 || until > FALLING_WINDOW_MS) continue;
+                        var r = byMayor.get(id);
+                        found.add(new FallingTown(r.name(), r.nation(), r.mayorName(), fallAt,
+                                r.open(), r.capital(), r.residents(), r.chunks(), r.balance()));
+                    }
+                    fallingChecked = Math.min(ids.size(), i + batch.size());
+                    if (progressive) publishFalling(found);
+                }
+                LOGGER.info("[TownyMap] Falling: {} towns fall within 14 days ({} mayors checked).",
+                        found.size(), ids.size());
+            } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+            } catch (RuntimeException e) {
+                LOGGER.warn("[TownyMap] Falling: sweep stopped early: {}", e.toString());
+            } finally {
+                publishFalling(found);
+                fallingRunning = false;
+                fallingVersion.incrementAndGet();
+            }
+        }, "TownyMap-Falling");
+        worker.setDaemon(true);
+        worker.start();
+    }
+
+    private static final Object SWEEP_PACE_LOCK = new Object();
+    private static long lastSweepBatchMs = 0L;
+
+    /**
+     * One slot per FALLING_BATCH_SPACING_MS across EVERY paced sweep -- the Falling tab and the purge
+     * lists both. Paced separately, opening a big nation while the Falling sweep was running would have
+     * doubled the rate to the API's whole 180 a minute, before anything else the mod sends.
+     */
+    private static void awaitSweepSlot() throws InterruptedException {
+        synchronized (SWEEP_PACE_LOCK) {
+            long wait = lastSweepBatchMs + FALLING_BATCH_SPACING_MS - System.currentTimeMillis();
+            if (wait > 0) Thread.sleep(wait);
+            lastSweepBatchMs = System.currentTimeMillis();
+        }
+    }
+
+    /** removalDates through the shared pace. A batch already cached costs no request and takes no slot. */
+    private static java.util.Map<String, Long> pacedRemovalDates(List<String> batch) throws InterruptedException {
+        java.util.Map<String, Long> cached = earthMcApi.cachedRemovalDates(batch);
+        if (cached != null) return cached;
+        awaitSweepSlot();
+        java.util.Map<String, Long> got = earthMcApi.removalDates(batch);
+        // Nothing back AND nothing remembered as absent means the request itself failed -- a refusal
+        // under load, say -- rather than a batch of opted-out players. Once more, on a fresh slot, or
+        // the whole batch would quietly drop out of the list.
+        if (got.isEmpty() && earthMcApi.cachedRemovalDates(batch) == null) {
+            awaitSweepSlot();
+            got = earthMcApi.removalDates(batch);
+        }
+        return got;
+    }
+
+    // ── Resident purges ──────────────────────────────────────────────────────
+
+    /**
+     * One resident's purge: the new day their last online plus 42 days lands on. From then they are
+     * inactive -- they stop counting toward the town's claim limit and the nation's bonus.
+     */
+    public record ResidentPurge(String name, long purgeAtMs, long lastOnlineMs) {}
+
+    private static final long PURGE_REFRESH_MS = 15L * 60 * 1000;
+    private static final long PURGE_INACTIVE_MS = 42L * 24 * 3600 * 1000;
+    private static final java.util.concurrent.ConcurrentHashMap<String, List<ResidentPurge>> purgeCache =
+            new java.util.concurrent.ConcurrentHashMap<>();
+    private static final java.util.concurrent.ConcurrentHashMap<String, Long> purgeAttemptAt =
+            new java.util.concurrent.ConcurrentHashMap<>();
+    private static final java.util.Set<String> purgeLoading = java.util.concurrent.ConcurrentHashMap.newKeySet();
+    /** One at a time: clicking through several nations queues their lists rather than racing them. */
+    private static final java.util.concurrent.ExecutorService PURGE_EXEC =
+            java.util.concurrent.Executors.newSingleThreadExecutor(r -> {
+                Thread t = new Thread(r, "TownyMap-Purges");
+                t.setDaemon(true);
+                return t;
+            });
+
+    /**
+     * Every resident's purge for one town or nation, soonest first -- or null while the first fetch for
+     * it is still running. Called from the page every frame, so it only ever starts a fetch when there
+     * is none running and the last one is older than PURGE_REFRESH_MS, stamped on the attempt.
+     *
+     * @param scope the cache key, e.g. {@code town:london} or {@code nation:france}
+     */
+    public static List<ResidentPurge> residentPurges(String scope, List<String> residents) {
+        if (earthMcApi == null || residents == null || residents.isEmpty()) return List.of();
+        long now = System.currentTimeMillis();
+        Long attempted = purgeAttemptAt.get(scope);
+        if ((attempted == null || now - attempted >= PURGE_REFRESH_MS) && purgeLoading.add(scope)) {
+            purgeAttemptAt.put(scope, now);
+            List<String> names = List.copyOf(residents);
+            PURGE_EXEC.execute(() -> {
+                try {
+                    List<ResidentPurge> out = new ArrayList<>(names.size());
+                    for (int i = 0; i < names.size(); i += 100) {
+                        List<String> batch = new ArrayList<>(names.subList(i, Math.min(names.size(), i + 100)));
+                        java.util.Map<String, Long> dates = pacedRemovalDates(batch);
+                        for (String n : batch) {
+                            Long removal = dates.get(n);
+                            if (removal == null) continue;   // opted out of the API: no date to give
+                            out.add(new ResidentPurge(n, net.townymap.api.EarthMcApiClient.newDayAfter(removal),
+                                    removal - PURGE_INACTIVE_MS));
+                        }
+                    }
+                    out.sort(java.util.Comparator.comparingLong(ResidentPurge::purgeAtMs)
+                            .thenComparing(ResidentPurge::name, String.CASE_INSENSITIVE_ORDER));
+                    purgeCache.put(scope, List.copyOf(out));
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                } catch (RuntimeException e) {
+                    LOGGER.warn("[TownyMap] Purges: could not read {}: {}", scope, e.toString());
+                } finally {
+                    purgeLoading.remove(scope);
+                }
+            });
+        }
+        return purgeCache.get(scope);
+    }
+
+    // ── Nation checkup ───────────────────────────────────────────────────────
+
+    /**
+     * One town in a nation checkup: whether it is about to fall, whether it is overclaimed, and how many
+     * of its residents are about to stop counting -- the three ways a town gets into trouble.
+     */
+    public record CheckupTown(String name, String mayor, long mayorLastOnlineMs, long fallAtMs, boolean capital,
+                              boolean open, boolean overclaimed, int chunks, int maxChunks, int residents,
+                              double balance, int purging14) {
+        public boolean fallingSoon(long now) { return fallAtMs > now && fallAtMs - now <= FALLING_WINDOW_MS; }
+    }
+
+    public record NationCheckup(String nation, List<CheckupTown> towns) {}
+
+    private static final java.util.concurrent.ConcurrentHashMap<String, NationCheckup> checkupCache =
+            new java.util.concurrent.ConcurrentHashMap<>();
+    private static final java.util.concurrent.ConcurrentHashMap<String, Long> checkupAttemptAt =
+            new java.util.concurrent.ConcurrentHashMap<>();
+    private static final java.util.Set<String> checkupLoading = java.util.concurrent.ConcurrentHashMap.newKeySet();
+    private static volatile String checkupProgress = "";
+    private static final java.util.concurrent.atomic.AtomicInteger checkupVersion =
+            new java.util.concurrent.atomic.AtomicInteger();
+
+    /**
+     * Every town in a nation, riskiest first -- or null while the checkup is running. Called by the page
+     * every frame, so it starts a run only when none is going for this nation and the last is more than
+     * fifteen minutes old, stamped on the attempt.
+     *
+     * <p>Towns come from the live map, free. Then each town's mayor, status, size and roster, one request
+     * per hundred towns; then the mayors' and residents' last-online dates through the shared pace. The
+     * resident dates land in the same cache as the nation page's purge list, so opening either warms the
+     * other.
+     */
+    public static NationCheckup nationCheckup(String nation) {
+        if (earthMcApi == null || apiClient == null || nation == null || nation.isBlank()) return null;
+        String key = nation.toLowerCase(Locale.ROOT);
+        long now = System.currentTimeMillis();
+        Long attempted = checkupAttemptAt.get(key);
+        if ((attempted == null || now - attempted >= PURGE_REFRESH_MS) && checkupLoading.add(key)) {
+            checkupAttemptAt.put(key, now);
+            PURGE_EXEC.execute(() -> runCheckup(nation, key));
+        }
+        return checkupCache.get(key);
+    }
+
+    /** What the running checkup is doing, for the page's live line; empty when none is running. */
+    public static String checkupProgress() { return checkupProgress; }
+
+    /** Changes when a checkup lands, so the tab rebuilds; read without starting anything. */
+    public static int checkupSignature() { return checkupVersion.get(); }
+
+    private static void runCheckup(String nation, String key) {
+        try {
+            // The overworld list, not the one being shown: a checkup is about the nation's towns, and on
+            // the Moon the shown list holds only their outposts.
+            List<TownData> earth = apiClient.getLiveTowns(WORLD_OVERWORLD);
+            if (earth.isEmpty()) earth = apiClient.getTowns();
+            List<String> names = new ArrayList<>();
+            for (TownData t : earth) {
+                String n = townNationOf(t.key());
+                if (n != null && n.trim().equalsIgnoreCase(nation.trim())) names.add(t.name());
+            }
+
+            List<net.townymap.api.EarthMcApiClient.CheckupInfo> infos = new ArrayList<>();
+            for (int i = 0; i < names.size(); i += 100) {
+                checkupProgress = "reading towns " + i + " / " + names.size();
+                awaitSweepSlot();
+                infos.addAll(earthMcApi.fetchCheckupTowns(new ArrayList<>(names.subList(i, Math.min(names.size(), i + 100)))));
+            }
+
+            List<String> mayorIds = new ArrayList<>();
+            for (var ci : infos) if (ci.mayorUuid() != null && !ci.mayorUuid().isBlank()) mayorIds.add(ci.mayorUuid());
+            java.util.Map<String, Long> mayorDates = new java.util.HashMap<>();
+            for (int i = 0; i < mayorIds.size(); i += 100) {
+                checkupProgress = "checking mayors";
+                mayorDates.putAll(pacedRemovalDates(new ArrayList<>(mayorIds.subList(i, Math.min(mayorIds.size(), i + 100)))));
+            }
+
+            java.util.LinkedHashSet<String> residentSet = new java.util.LinkedHashSet<>();
+            for (var ci : infos) residentSet.addAll(ci.residentNames());
+            List<String> residents = new ArrayList<>(residentSet);
+            java.util.Map<String, Long> residentDates = new java.util.HashMap<>();
+            for (int i = 0; i < residents.size(); i += 100) {
+                checkupProgress = "checking residents " + i + " / " + residents.size();
+                residentDates.putAll(pacedRemovalDates(new ArrayList<>(residents.subList(i, Math.min(residents.size(), i + 100)))));
+            }
+
+            long now = System.currentTimeMillis();
+            List<CheckupTown> out = new ArrayList<>(infos.size());
+            for (var ci : infos) {
+                Long mayorRemoval = ci.mayorUuid() == null ? null : mayorDates.get(ci.mayorUuid());
+                long fallAt = mayorRemoval == null ? 0L : net.townymap.api.EarthMcApiClient.newDayAfter(mayorRemoval);
+                long mayorLastOnline = mayorRemoval == null ? 0L : mayorRemoval - PURGE_INACTIVE_MS;
+                int purging = 0;
+                for (String r : ci.residentNames()) {
+                    Long d = residentDates.get(r);
+                    if (d == null) continue;
+                    long at = net.townymap.api.EarthMcApiClient.newDayAfter(d);
+                    if (at > now && at - now <= FALLING_WINDOW_MS) purging++;
+                }
+                out.add(new CheckupTown(ci.name(), ci.mayorName(), mayorLastOnline, fallAt, ci.capital(), ci.open(),
+                        ci.overclaimed(), ci.chunks(), ci.maxChunks(), ci.residents(), ci.balance(), purging));
+            }
+            // Riskiest first: about to fall, then overclaimed (anyone may take its land now), then losing
+            // residents (heading for one or the other), then the healthy ones by name.
+            out.sort(java.util.Comparator
+                    .comparingInt((CheckupTown t) -> t.fallingSoon(now) ? 0 : t.overclaimed() ? 1 : t.purging14() > 0 ? 2 : 3)
+                    .thenComparingLong(t -> t.fallingSoon(now) ? t.fallAtMs() : Long.MAX_VALUE)
+                    .thenComparingInt(t -> -t.purging14())
+                    .thenComparing(CheckupTown::name, String.CASE_INSENSITIVE_ORDER));
+            checkupCache.put(key, new NationCheckup(nation, List.copyOf(out)));
+        } catch (InterruptedException ie) {
+            Thread.currentThread().interrupt();
+        } catch (RuntimeException e) {
+            LOGGER.warn("[TownyMap] Checkup: could not check {}: {}", nation, e.toString());
+        } finally {
+            checkupLoading.remove(key);
+            checkupProgress = "";
+            checkupVersion.incrementAndGet();
+        }
+    }
+
+    private static void publishFalling(List<FallingTown> found) {
+        List<FallingTown> sorted = new ArrayList<>(found);
+        sorted.sort(java.util.Comparator.comparingLong(FallingTown::fallAtMs)
+                .thenComparing(FallingTown::name, String.CASE_INSENSITIVE_ORDER));
+        fallingTowns = List.copyOf(sorted);
+        fallingVersion.incrementAndGet();
+    }
+
     /** True once the full roster sweep has landed, so the panel can say which set it is showing. */
     public static boolean playerSweepComplete() { return !allPlayers.isEmpty(); }
 
@@ -4870,7 +5271,9 @@ public class TownyMapMod implements ClientModInitializer {
         if (earthMcApi == null || apiClient == null || renderer == null || config == null) return;
         // Only the highlight modes (Public/Overclaim/Open) read per-town details; the alliance layers get
         // everything they need from the markers' nation, so skip the bulk /towns prefetch for them.
-        if (config.townStatusOverlayMode < 1 || config.townStatusOverlayMode > 3) return;
+        // ...and an m:public/open/overclaim filter, which reads the same cards.
+        boolean filterNeedsCards = net.townymap.gui.TownSearchOverlay.filterNeedsTownDetails();
+        if ((config.townStatusOverlayMode < 1 || config.townStatusOverlayMode > 3) && !filterNeedsCards) return;
         if (scale <= 0) return;
         long now = System.currentTimeMillis();
         if (now - lastVisibleTownDetailsRequestMs < 500L) return;
@@ -4886,14 +5289,30 @@ public class TownyMapMod implements ClientModInitializer {
         // per town. Bounded so a continental zoom-out can't queue thousands of names in a cycle.
         List<String> names = new ArrayList<>();
         List<String> keys = new ArrayList<>();
-        renderer.forEachVisibleTownDetail(worldLeft, worldRight, worldTop, worldBottom, MAX_TOWN_DETAIL_BATCH,
-                (name, key) -> {
-                    if (townDetailsCache.containsKey(key) || townDetailsLoading.contains(key)
-                            || requestDeferred(townDetailsDeferredAt, key, now)) return false;
-                    names.add(name);
-                    keys.add(key);
-                    return true;
-                });
+        if (filterNeedsCards) {
+            // Not through the renderer: the filter removes every town it cannot yet show as a match,
+            // including the ones whose card has not loaded -- exactly the ones it is waiting on. The
+            // renderer's index holds only what is drawn, so it would never offer them, and m:open would
+            // stall on whatever was cached when it was typed. The live list in view does offer them.
+            for (TownData t : apiClient.getTowns()) {
+                if (names.size() >= MAX_TOWN_DETAIL_BATCH) break;
+                if (!t.intersectsWorld(worldLeft, worldRight, worldTop, worldBottom)) continue;
+                String key = t.key();
+                if (townDetailsCache.containsKey(key) || townDetailsLoading.contains(key)
+                        || requestDeferred(townDetailsDeferredAt, key, now)) continue;
+                names.add(t.name());
+                keys.add(key);
+            }
+        } else {
+            renderer.forEachVisibleTownDetail(worldLeft, worldRight, worldTop, worldBottom, MAX_TOWN_DETAIL_BATCH,
+                    (name, key) -> {
+                        if (townDetailsCache.containsKey(key) || townDetailsLoading.contains(key)
+                                || requestDeferred(townDetailsDeferredAt, key, now)) return false;
+                        names.add(name);
+                        keys.add(key);
+                        return true;
+                    });
+        }
         requestTownDetailsBulk(names, keys);
     }
 

@@ -100,6 +100,13 @@ public class WorldMapRenderer {
     private final Set<RenderTown> visibleTownSeen = Collections.newSetFromMap(new IdentityHashMap<>());
     private final Set<RenderTown> detailQuerySeen = Collections.newSetFromMap(new IdentityHashMap<>());
     private volatile TownRenderCache townRenderCache = TownRenderCache.empty();
+    /**
+     * The last cache built from an unfiltered source. While a filter is up it is what the filter
+     * replaced, so leaving the filter can swap straight back to it -- and a rebuild can borrow its
+     * geometry, since the filtered cache holds only the matched towns. Outside a filter it is simply
+     * the current cache, so it costs nothing extra.
+     */
+    private volatile TownRenderCache lastUnfilteredCache = TownRenderCache.empty();
     private volatile List<TownData> townCacheRequestedSource = List.of();
     private final Set<String> favoriteTownKeys = new HashSet<>();
     private int favoriteTownCount = -1;
@@ -148,6 +155,22 @@ public class WorldMapRenderer {
                                                                // site's faint 0.3, which read fuzzy in-game
     private static final int SITE_FILL_ALPHA = 64;              // ~0.25 — a touch over the site's 0.2 so
                                                                 // the nation fill colour actually reads
+    // A search filter leaves only its matches on the map, so they can afford to be bolder than a town
+    // among 5,800 others. Each opacity moves this far toward solid -- fill much less than stroke, so the
+    // terrain still reads through a claim. Smooth style: stroke 165 -> 225, fill 64 -> 112.
+    private static final double VIVID_STROKE_TOWARD_SOLID = 0.67;
+    private static final double VIVID_FILL_TOWARD_SOLID = 0.25;
+    // ...and each colour moves this far toward full saturation and brightness, hue kept. A colour below
+    // VIVID_MIN_SATURATION is a grey and keeps its colour, taking only the opacity boost: its hue is
+    // meaningless (pure grey reads as red), and brightening it turned black -- the fourth most common
+    // nation colour, 287 towns -- into a washed-out grey, the opposite of vivid.
+    private static final double VIVID_SATURATION = 0.45;
+    private static final double VIVID_BRIGHTNESS = 0.30;
+    private static final double VIVID_MIN_SATURATION = 0.10;
+    // Ruins are drawn live in the map-mode colour, outline AND fill, on every map -- see renderRuinsLayer.
+    // Stronger than a town's fill on purpose: a ruin is small, sparse, and the thing being pointed at.
+    private static final int RUIN_STROKE_ALPHA = 225;   // ~0.88, a filtered town's outline
+    private static final int RUIN_FILL_ALPHA = 140;     // ~0.55, so the fill reads as colour, not a tint
     // Overview tiles are few but expensive (thousands of towns each), so parallelise their rasterisation
     // to shorten the load when zooming into a new coarse bucket — capped so it never starves the render
     // thread / game tick.
@@ -221,9 +244,12 @@ public class WorldMapRenderer {
     private int recoloredMode = -1;
     private int recoloredVersion = -1;
     // Same memo pattern for the search-filter dim, keyed on the filter's own version.
-    private List<TownData> filtered;
+    private volatile List<TownData> filtered;   // read by the cache builder to decide TownRenderCache.vivid
     private List<TownData> filteredBase;
     private int filteredVersion = -1;
+    // Same memo pattern for the Ruins mode's dim, keyed on the drawing list it was built from.
+    private List<TownData> ruinModeList;
+    private List<TownData> ruinModeBase;
 
     public WorldMapRenderer(TownyMapConfig config, SquaremapApiClient api) {
         this.config = config;
@@ -307,13 +333,16 @@ public class WorldMapRenderer {
         // player dots: they are ctx.fill quads and the town outline tiles are textured draws, which paint
         // over ctx.fill within a single GuiGraphicsExtractor batch. Drawn in render() they ended up hidden behind
         // the tiles. By here the tile batch has been flushed, so they sit on top as they used to.
-        if (config.townsEnabled) {
+        // A filter shows only the towns it matched, so neither the just-claimed chunks (a town's, drawn
+        // apart from its outline) nor the players belong on the map while one is on.
+        boolean filtering = showingFilter();
+        if (config.townsEnabled && !filtering) {
             renderOptimisticClaimChunks(ctx, cameraX, cameraZ, blockScale, sw, sh,
                     cameraX - sw / 2.0 / blockScale, cameraX + sw / 2.0 / blockScale,
                     cameraZ - sh / 2.0 / blockScale, cameraZ + sh / 2.0 / blockScale);
         }
 
-        if (!config.playersEnabled) return;
+        if (!config.playersEnabled || filtering) return;
         renderPlayers(ctx, cameraX, cameraZ, blockScale, sw, sh, playerDetails);
     }
 
@@ -550,9 +579,15 @@ public class WorldMapRenderer {
         //  - Blocky: there are no tiles at all, so nothing to match. Use the user's Border/Fill Opacity
         //    settings, which is what 1.3.1 did - forcing the tile alphas here (stroke 220 -> 165,
         //    fill 35 -> 64) is what made "blocky" look washed out rather than like the old style.
-        int strokeAlpha = config.smoothTownOutlines ? SITE_STROKE_ALPHA : (config.borderAlpha & 0xFF);
-        int interiorAlpha = config.smoothTownOutlines ? SITE_FILL_ALPHA : (config.fillAlpha & 0xFF);
+        // Boosted exactly as the bake boosts them, for the same reason the base values match: otherwise
+        // zooming across the tile boundary would visibly change how bold a filtered town is.
+        boolean vividTowns = townRenderCache.vivid();
+        int strokeAlpha = vividAlpha(config.smoothTownOutlines ? SITE_STROKE_ALPHA : (config.borderAlpha & 0xFF),
+                vividTowns ? VIVID_STROKE_TOWARD_SOLID : 0);
+        int interiorAlpha = vividAlpha(config.smoothTownOutlines ? SITE_FILL_ALPHA : (config.fillAlpha & 0xFF),
+                vividTowns ? VIVID_FILL_TOWARD_SOLID : 0);
         for (RenderTown town : visibleTowns) {
+            if (drawnAsRuin(town.key())) continue;   // drawn live instead -- see renderRuinsLayer
             // town.key() is already lower-cased, so no per-town String allocation here.
             boolean favorite = haveFavorites && favoriteTownKeys.contains(town.key());
             boolean statusHighlighted = overlayOn && isStatusHighlighted(town, townDetails);
@@ -972,8 +1007,10 @@ public class WorldMapRenderer {
         boolean smooth = config.smoothTownOutlines;
         double guiScale = ppb / density;                       // GUI-space blockScale this tile represents
         int lod = smooth ? 0 : Math.min(LOD_GRID.length - 1, selectLod(guiScale));
-        int strokeAlphaT = smooth ? SITE_STROKE_ALPHA : (config.borderAlpha & 0xFF);
-        int fillAlphaT   = smooth ? SITE_FILL_ALPHA   : (config.fillAlpha & 0xFF);
+        int strokeAlphaT = vividAlpha(smooth ? SITE_STROKE_ALPHA : (config.borderAlpha & 0xFF),
+                snapshot.vivid() ? VIVID_STROKE_TOWARD_SOLID : 0);
+        int fillAlphaT   = vividAlpha(smooth ? SITE_FILL_ALPHA   : (config.fillAlpha & 0xFF),
+                snapshot.vivid() ? VIVID_FILL_TOWARD_SOLID : 0);
         // The direct path also suppresses fills past FILL_MAX_TOWNS, but that is a per-frame cost guard
         // which a baked tile does not need; the scale gate is the part that is actually about looks.
         boolean bakeFill = smooth || guiScale >= TOWN_FILL_MIN_SCALE;
@@ -1005,6 +1042,7 @@ public class WorldMapRenderer {
             }
             for (RenderTown town : towns) {
                 if (!town.intersectsWorld(left, right, top, bottom)) continue;
+                if (drawnAsRuin(town.key())) continue;   // drawn live instead -- see renderRuinsLayer
                 // Each layer bakes only its own towns, through the SAME rasteriser — so a highlighted
                 // town's line is pixel-identical to its neighbours', which stroking it live could never
                 // achieve (a ctx.fill line cannot be an anti-aliased sub-pixel stroke over a soft fill).
@@ -1323,6 +1361,52 @@ public class WorldMapRenderer {
     // a 4-call bounding-box outline so the town is always visible.  This fallback
     // fires rarely and costs at most 4 draw calls when it does.
 
+    /** Whether this town is a ruin, which the tiles and the close-up pass leave to renderRuinsLayer. Not
+     *  in archive mode: a snapshot's towns are history, and one sharing a ruin's name is not that ruin. */
+    private static boolean drawnAsRuin(String key) {
+        return !TownyMapMod.isArchiveMode()
+                && net.townymap.api.RuinedTownTracker.isRuin(TownyMapMod.activeWorldKey(), key);
+    }
+
+    /**
+     * Ruins, drawn live in the map-mode colour -- outline AND fill, rainbow included -- wherever they are
+     * shown: the always-on layer, the Ruins mode and an m:ruins filter.
+     *
+     * <p>Kept out of the baked tiles altogether. A tile layer carries a single tint, and the one that
+     * animates is the highlight layer, which the search flash and Public/Open/Overclaim already own:
+     * ruins put there took the highlight colour only in the Ruins mode, blinked white with any search
+     * flash, and kept the faint quarter-opacity fill of a highlighted town -- an animated outline round a
+     * grey middle. Live, they are a few dozen shapes, a few hundred fills a frame; and because a ruin is
+     * traced from whole chunks, its crisp outline is its exact shape rather than a coarser one.
+     *
+     * <p>Called from the late pass, after the tile batch is flushed: a ctx.fill drawn under a textured
+     * tile in the same batch is painted over. Only the ruins in the snapshot being drawn are shown, so a
+     * filter that did not match one has already taken it off.
+     */
+    public void renderRuinsLayer(GuiGraphicsExtractor ctx, double cameraX, double cameraZ, double blockScale,
+                                 int sw, int sh) {
+        if (config == null || !config.townsEnabled || blockScale <= 0 || TownyMapMod.isArchiveMode()) return;
+        List<TownData> ruins = net.townymap.api.RuinedTownTracker.ruinedFor(TownyMapMod.activeWorldKey());
+        if (ruins.isEmpty()) return;
+        TownRenderCache snapshot = townRenderCache;
+        int rgb = statusHighlightRgb();
+        int stroke = (RUIN_STROKE_ALPHA << 24) | rgb;
+        int fill = (RUIN_FILL_ALPHA << 24) | rgb;
+        // The search flash rides the tiles for every other town; a ruin is not on them, so it blinks here.
+        Set<String> flashing = net.townymap.render.SearchFlash.activeTownKeys();
+        int flashTint = flashing.isEmpty() ? 0 : net.townymap.render.SearchFlash.tint();
+        for (TownData ruin : ruins) {
+            RenderTown town = snapshot.byName().get(ruin.key());
+            if (town == null) continue;
+            int outline = (flashTint >>> 24) > 0 && flashing.contains(town.key()) ? flashTint : stroke;
+            List<RingGeometry> rings = town.rings();
+            for (int ri = 0; ri < rings.size(); ri++) {
+                renderRing(ctx, rings.get(ri), 0, outline, fill, ri == 0 ? town.fillData() : null,
+                        cameraX, cameraZ, blockScale, sw, sh);
+            }
+        }
+    }
+
     private void renderRing(GuiGraphicsExtractor ctx, RingGeometry ring, int lodBoost,
                             int borderColor, int fillColor, int[] townFill,
                             double cameraX, double cameraZ, double blockScale,
@@ -1463,6 +1547,29 @@ public class WorldMapRenderer {
         return hsvToRgb(hue, 0.78, 1.0);
     }
 
+    /** An opacity moved {@code towardSolid} of the way to fully opaque; 0 leaves it as it is. */
+    private static int vividAlpha(int alpha, double towardSolid) {
+        return (int) Math.round(alpha + (255 - alpha) * towardSolid);
+    }
+
+    /** A town colour pushed toward full saturation and brightness, hue kept -- see VIVID_SATURATION. */
+    private static int vivid(int rgb) {
+        double r = ((rgb >> 16) & 0xFF) / 255.0, g = ((rgb >> 8) & 0xFF) / 255.0, b = (rgb & 0xFF) / 255.0;
+        double max = Math.max(r, Math.max(g, b));
+        double min = Math.min(r, Math.min(g, b));
+        double chroma = max - min;
+        double sat = max == 0 ? 0 : chroma / max;
+        double hue;
+        if (chroma == 0)   hue = 0;
+        else if (max == r) hue = ((g - b) / chroma) / 6.0;
+        else if (max == g) hue = (2 + (b - r) / chroma) / 6.0;
+        else               hue = (4 + (r - g) / chroma) / 6.0;
+        if (sat < VIVID_MIN_SATURATION) return rgb & 0xFFFFFF;   // a grey: see VIVID_MIN_SATURATION
+        if (hue < 0) hue += 1;
+        return hsvToRgb(hue, sat + (1 - sat) * VIVID_SATURATION, max + (1 - max) * VIVID_BRIGHTNESS)
+                & 0xFFFFFF;
+    }
+
     private static int hsvToRgb(double hue, double saturation, double value) {
         double h = (hue - Math.floor(hue)) * 6.0;
         int sector = (int) Math.floor(h);
@@ -1549,6 +1656,11 @@ public class WorldMapRenderer {
                                          int limit, BiPredicate<String, String> action) {
         TownRenderCache cache = townRenderCache();
         int issued = 0;
+        // The cache carries the grey ruins too (they are drawn), but this sweep is what spends keyed
+        // /v4 lookups -- and a ruin has no card, no hover and nothing worth a request. Resolved once
+        // rather than per town; heldCount() is normally 0 and then costs nothing at all.
+        String ruinWorld = TownyMapMod.activeWorldKey();
+        boolean skipRuins = net.townymap.api.RuinedTownTracker.heldCount() > 0;
 
         int minCellX = floorToIndexCell(worldLeft);
         int maxCellX = floorToIndexCell(worldRight);
@@ -1561,6 +1673,7 @@ public class WorldMapRenderer {
         if (cellCount > Math.max(1, cache.spatialIndex().size())) {
             for (RenderTown town : cache.allTowns()) {
                 if (!town.intersectsWorld(worldLeft, worldRight, worldTop, worldBottom)) continue;
+                if (skipRuins && net.townymap.api.RuinedTownTracker.isRuin(ruinWorld, town.key())) continue;
                 if (action.test(town.name(), town.key()) && ++issued >= limit) return;
             }
             return;
@@ -1574,6 +1687,7 @@ public class WorldMapRenderer {
                 for (RenderTown town : cellTowns) {
                     if (!detailQuerySeen.add(town)) continue;   // town spans several cells
                     if (!town.intersectsWorld(worldLeft, worldRight, worldTop, worldBottom)) continue;
+                    if (skipRuins && net.townymap.api.RuinedTownTracker.isRuin(ruinWorld, town.key())) continue;
                     if (action.test(town.name(), town.key()) && ++issued >= limit) return;
                 }
             }
@@ -1584,39 +1698,58 @@ public class WorldMapRenderer {
         List<TownData> towns = currentRenderSource();
         TownRenderCache cache = townRenderCache;
         if (cache.matches(towns)) return cache;
+        // Leaving a filter. The cache it replaced is still held, so swap straight back to it rather than
+        // rebuilding every town: that rebuild was the moment the filtered view lingered on screen and
+        // then the whole map popped back at once.
+        TownRenderCache unfiltered = lastUnfilteredCache;
+        if (unfiltered.matches(towns)) {
+            townRenderCache = unfiltered;
+            return unfiltered;
+        }
+        // A filter that matches nothing is a real answer, not a list still loading, so it gets an empty
+        // cache at once. requestTownRenderCacheBuild() ignores an empty list on purpose -- outside a
+        // filter that only ever means "not loaded yet" -- so without this the last full cache stayed up
+        // and a filter with no matches went on showing every town.
+        if (towns.isEmpty() && net.townymap.gui.TownSearchOverlay.isFilterActive()) {
+            TownRenderCache empty = new TownRenderCache(towns, 0, Map.of(), Map.of(), List.of(), true);
+            townRenderCache = empty;
+            return empty;
+        }
         requestTownRenderCacheBuild(towns);
         return cache;
     }
 
-    /** The town list to render this frame: alliance-recoloured in modes 4/5, otherwise api.getTowns(). */
+    /** The town list to render this frame: alliance-recoloured in modes 4/5, otherwise the render list. */
     private List<TownData> currentRenderSource() {
         List<TownData> s = renderSource;
-        return s != null ? s : api.getTowns();
+        return s != null ? s : api.getRenderTowns();
     }
 
     private List<TownData> effectiveSource() {
-        List<TownData> base = api.getTowns();
+        // getRenderTowns, not getTowns: this is the drawing list, so it carries the ruins too. They go
+        // through the filter and the recolour with everything else, so a filter that did not match one
+        // takes it off the map; renderRuinsLayer then draws whichever are left.
+        List<TownData> base = api.getRenderTowns();
         // Archive snapshots keep their own historical colours: the alliance recolour resolves nations from the
         // LIVE feed, which doesn't know the archived towns, so applying it here would black the whole snapshot
         // out (and make leaving archive look like nothing changed). Always show the snapshot as-is.
         if (TownyMapMod.isArchiveMode()) return base;
 
-        // A property filter in the search bar dims the map the same way an alliance layer does: matches keep
-        // their colour, everything else goes black, so the result set reads at a glance instead of being a
-        // list you have to cross-reference. Takes precedence — you filtered, that's what you want to see.
+        // A property filter in the search bar takes precedence over every layer: you filtered, so that is
+        // what you want to see. Unmatched towns are REMOVED, border and fill both, rather than blacked out
+        // the way an alliance layer does it: a filter answers "show me these", and dark outlines over every
+        // other claim were still a map of everything. The screenshot option that used to drop dimmed towns
+        // is now simply what a filter does.
         if (net.townymap.gui.TownSearchOverlay.isFilterActive()) {
             java.util.Set<String> keep = net.townymap.gui.TownSearchOverlay.filterMatches();
             int fVersion = net.townymap.gui.TownSearchOverlay.filterVersion();
-            boolean dropDimmed = TownyMapMod.composingScreenshot() && TownyMapMod.screenshotHidesDimmedTowns();
-            if (!dropDimmed && base == filteredBase && fVersion == filteredVersion && filtered != null) {
+            if (base == filteredBase && fVersion == filteredVersion && filtered != null) {
                 return filtered;
             }
-            ArrayList<TownData> out = new ArrayList<>(base.size());
+            ArrayList<TownData> out = new ArrayList<>(keep.size());
             for (TownData t : base) {
-                if (keep.contains(t.key())) out.add(t);
-                else if (!dropDimmed) out.add(t.withColors(0x000000, 0x000000));
+                if (keep.contains(t.key())) out.add(t.withColors(vivid(t.rgbColor()), vivid(t.fillRgbColor())));
             }
-            if (dropDimmed) return List.copyOf(out);   // one-off for the capture; don't poison the cache
             filteredBase = base;
             filteredVersion = fVersion;
             filtered = List.copyOf(out);
@@ -1624,6 +1757,7 @@ public class WorldMapRenderer {
         }
 
         int mode = config == null ? 0 : config.townStatusOverlayMode;
+        if (mode == TownyMapMod.RUINED_MODE) return ruinedModeSource(base);
         if (mode != 4 && mode != 5) return base;   // not an alliance layer → identity preserved (no rebuild)
         int version = TownyMapMod.allianceDataVersion();
         if (version == 0) return base;             // alliance data not loaded yet → keep normal colours
@@ -1650,6 +1784,33 @@ public class WorldMapRenderer {
         return recolored;
     }
 
+    /**
+     * Ruins mode: every living town blacked out so the ruins stand alone, the way the alliance layers
+     * leave only their members lit. The ruins are left untouched HERE: they never reach the bake at all,
+     * since renderRuinsLayer draws them live in the map-mode colour, rainbow included, on every map.
+     *
+     * <p>Nothing is dimmed until there is a ruin to show. With no key, or before the first answer, a
+     * blacked-out map with nothing lit would look broken rather than empty; the mode button says which
+     * it is. Earth only: the Moon has no ruins to single out, so it is left as it is.
+     */
+    private List<TownData> ruinedModeSource(List<TownData> base) {
+        String world = TownyMapMod.activeWorldKey();
+        if (!TownyMapMod.viewingEarth() || net.townymap.api.RuinedTownTracker.ruinedFor(world).isEmpty()) {
+            return base;
+        }
+        boolean dropDimmed = TownyMapMod.composingScreenshot() && TownyMapMod.screenshotHidesDimmedTowns();
+        if (!dropDimmed && base == ruinModeBase && ruinModeList != null) return ruinModeList;
+        ArrayList<TownData> out = new ArrayList<>(base.size());
+        for (TownData t : base) {
+            if (net.townymap.api.RuinedTownTracker.isRuin(world, t.key())) out.add(t);
+            else if (!dropDimmed) out.add(t.withColors(0x000000, 0x000000));
+        }
+        if (dropDimmed) return List.copyOf(out);   // one-off for the capture; don't poison the cache
+        ruinModeBase = base;
+        ruinModeList = List.copyOf(out);
+        return ruinModeList;
+    }
+
     private void requestTownRenderCacheBuild(List<TownData> towns) {
         if (towns.isEmpty()) return;
         if (towns == townCacheRequestedSource && townCacheBuildRunning.get()) return;
@@ -1658,7 +1819,13 @@ public class WorldMapRenderer {
         townCacheExecutor.execute(() -> {
             List<TownData> source = townCacheRequestedSource;
             try {
-                TownRenderCache built = buildTownRenderCache(source, townRenderCache);
+                // Whether this snapshot is the filtered list is decided HERE and stored with it, so the bake
+                // and the direct path read one answer for one set of towns. Asked of the renderer at bake
+                // time instead, it could flip while an older snapshot was still baking and leave the map
+                // half vivid and half not for as long as the new cache took to build.
+                TownRenderCache built = buildTownRenderCache(source, townRenderCache, lastUnfilteredCache,
+                        source == filtered);
+                if (!built.vivid()) lastUnfilteredCache = built;
                 if (currentRenderSource() == source) {
                     townRenderCache = built;
                 }
@@ -1671,12 +1838,13 @@ public class WorldMapRenderer {
         });
     }
 
-    private static TownRenderCache buildTownRenderCache(List<TownData> towns, TownRenderCache previous) {
+    private static TownRenderCache buildTownRenderCache(List<TownData> towns, TownRenderCache previous,
+                                                        TownRenderCache fallback, boolean vivid) {
         Map<String, RenderTown> byName = new HashMap<>(Math.max(16, towns.size() * 2));
         Map<Long, List<RenderTown>> mutableSpatialIndex = new HashMap<>();
         ArrayList<RenderTown> allTowns = new ArrayList<>(towns.size());
         for (TownData town : towns) {
-            RenderTown renderTown = reusableRenderTown(town, previous);
+            RenderTown renderTown = reusableRenderTown(town, previous, fallback);
             allTowns.add(renderTown);
             byName.put(renderTown.key(), renderTown);
 
@@ -1696,13 +1864,23 @@ public class WorldMapRenderer {
             spatialIndex.put(entry.getKey(), List.copyOf(entry.getValue()));
         }
         return new TownRenderCache(towns, towns.size(), Map.copyOf(byName),
-                Map.copyOf(spatialIndex), List.copyOf(allTowns));
+                Map.copyOf(spatialIndex), List.copyOf(allTowns), vivid);
     }
 
-    private static RenderTown reusableRenderTown(TownData town, TownRenderCache previous) {
+    private static RenderTown reusableRenderTown(TownData town, TownRenderCache previous,
+                                                 TownRenderCache fallback) {
         RenderTown cached = previous.byName().get(town.key());
-        if (cached != null && cached.signature() == town.renderSignature()) {
-            return cached;
+        if (cached == null && fallback != null && fallback != previous) cached = fallback.byName().get(town.key());
+        if (cached == null) return RenderTown.from(town);
+        if (cached.signature() == town.renderSignature()) return cached;
+        // Same outline, new colours: a filter's bold copy, an alliance tint, a dimmed town. The geometry
+        // depends only on the rings, and withColors() hands the SAME ring list to the copy, so identity
+        // proves it unchanged and it is reused as built. The signature includes the colours, so before
+        // this every recolour -- entering or leaving a filter, switching alliance layers -- re-traced
+        // the outline and fill of every town it touched, up to all 5,800.
+        if (cached.data().polygonRings() == town.polygonRings()) {
+            return new RenderTown(town, town.name(), town.key(), town.renderSignature(), cached.rings(),
+                    cached.fillData(), town.minX(), town.maxX(), town.minZ(), town.maxZ());
         }
         return RenderTown.from(town);
     }
@@ -1721,12 +1899,13 @@ public class WorldMapRenderer {
         return width >= minPixels || height >= minPixels;
     }
 
+    /** @param vivid built from a search filter's matches -- drawn bolder, see VIVID_* */
     private record TownRenderCache(List<TownData> source, int sourceSize,
                                    Map<String, RenderTown> byName,
                                    Map<Long, List<RenderTown>> spatialIndex,
-                                   List<RenderTown> allTowns) {
+                                   List<RenderTown> allTowns, boolean vivid) {
         private static TownRenderCache empty() {
-            return new TownRenderCache(List.of(), 0, Map.of(), Map.of(), List.of());
+            return new TownRenderCache(List.of(), 0, Map.of(), Map.of(), List.of(), false);
         }
 
         private boolean matches(List<TownData> towns) {
@@ -2042,6 +2221,7 @@ public class WorldMapRenderer {
 
         ArrayList<StarHit> hits = new ArrayList<>();
         for (EarthMcNationData nation : nationDetails.values()) {
+            if (starHiddenByFilter(nation.capitalName())) continue;
             double markerX, markerZ;
 
             // The API's nation spawn is an EARTH coordinate. On another world it would plant the star at
@@ -2093,6 +2273,7 @@ public class WorldMapRenderer {
         }
         ArrayList<StarHit> hits = new ArrayList<>();
         for (Map.Entry<String, String> e : capitals.entrySet()) {
+            if (starHiddenByFilter(e.getValue())) continue;
             TownData capital = townByName(e.getValue());
             if (capital == null) continue;   // no claim in the world being shown
             double markerX = capital.centerX();
@@ -2107,6 +2288,32 @@ public class WorldMapRenderer {
             hits.add(new StarHit(x, y, api.getTownNation(e.getValue().toLowerCase(Locale.ROOT))));
         }
         nationStarHits = hits.isEmpty() ? List.of() : List.copyOf(hits);
+    }
+
+    /**
+     * While a filter is on, a capital star stays only if its capital is one of the matches. That covers
+     * "the town applies" directly and "the nation applies" too: a nation: filter matches every town of
+     * the nation, its capital included. A star with no known capital cannot be judged, so it goes.
+     */
+    private boolean starHiddenByFilter(String capitalName) {
+        if (capitalName == null || capitalName.isBlank()) return showingFilter();
+        return hiddenByShownFilter(capitalName.toLowerCase(Locale.ROOT));
+    }
+
+    /**
+     * Whether the towns on screen are a search filter's matches. Read from the snapshot being DRAWN, not
+     * from the filter setting: the setting flips the instant you type, the drawn towns follow a moment
+     * later, and stars, players and the hover keyed on the setting jumped ahead of the towns -- players
+     * vanishing before the claims did, a hover answering for a town still on screen.
+     */
+    public boolean showingFilter() {
+        return townRenderCache.vivid();
+    }
+
+    /** Whether a shown filter has left this town off the map, so it should answer neither hover nor click. */
+    public boolean hiddenByShownFilter(String key) {
+        TownRenderCache c = townRenderCache;
+        return c.vivid() && !c.byName().containsKey(key);
     }
 
     private record StarHit(int x, int y, String nation) {}

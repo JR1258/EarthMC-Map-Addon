@@ -273,6 +273,9 @@ public class TownyMapConfigScreen extends Screen {
         option("Town Borders", onOff(cfg.townsEnabled, v -> cfg.townsEnabled = v),
                 () -> cfg.townsEnabled == DEFAULTS.townsEnabled,
                 () -> cfg.townsEnabled = DEFAULTS.townsEnabled);
+        option("Ruined Towns", onOff(cfg.ruinedTownsEnabled, v -> cfg.ruinedTownsEnabled = v),
+                () -> cfg.ruinedTownsEnabled == DEFAULTS.ruinedTownsEnabled,
+                () -> cfg.ruinedTownsEnabled = DEFAULTS.ruinedTownsEnabled);
         option("Map World", cycle(cfg.mapWorldMode, new int[]{0, 1, 2},
                         TownyMapConfigScreen::mapWorldModeText,
                         v -> cfg.mapWorldMode = v),

@@ -1028,16 +1028,25 @@ final class SquaremapTileRenderer {
         }
     }
 
-    /** Map tile drawn with nearest sampling, so each block stays a sharp square at any zoom. */
+    /**
+     * Map tile: sharp squares when enlarged, smoothed when shrunk, which is how Xaero draws its own terrain.
+     *
+     * <p>Zoomed out, one screen pixel covers several tile pixels. Nearest sampling keeps one of those and
+     * drops the rest, which shows up as grain and flickers while the map is dragged.
+     *
+     * <p>The mipmap flag has to stay on although a tile has only one level. With it off the game caps the
+     * LOD at 0, OpenGL applies that cap before it chooses between the two filters, and every tile then
+     * counts as enlarged -- so the first filter would never be used.
+     */
     private static final class CrispTileTexture extends DynamicTexture {
         private CrispTileTexture(java.util.function.Supplier<String> name, NativeImage image) {
             super(name, image);
             this.sampler = RenderSystem.getSamplerCache().getSampler(
                     AddressMode.CLAMP_TO_EDGE,
                     AddressMode.CLAMP_TO_EDGE,
-                    FilterMode.NEAREST,
-                    FilterMode.NEAREST,
-                    false);
+                    FilterMode.LINEAR,    // shrunk
+                    FilterMode.NEAREST,   // enlarged
+                    true);
         }
     }
 }

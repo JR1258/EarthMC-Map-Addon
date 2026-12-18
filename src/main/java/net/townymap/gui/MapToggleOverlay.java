@@ -302,6 +302,10 @@ public final class MapToggleOverlay {
             // empty map for the second it takes.
             case 7 -> net.townymap.integration.CustomOverlayManager.hasIceHighways()
                     ? "Highways" : "Highways...";
+            // Ruins come from the API, so say why the map looks unchanged: still loading, or no key to
+            // ask with. Short on purpose -- the button is 92px and does not trim.
+            case 8 -> net.townymap.api.RuinedTownTracker.hasLoaded() ? "Ruins"
+                    : TownyMapMod.apiKeyState().usable() ? "Ruins..." : "Ruins (key)";
             default -> "None";
         };
     }

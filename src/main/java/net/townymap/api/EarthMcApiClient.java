@@ -187,6 +187,14 @@ public class EarthMcApiClient {
     private final java.util.concurrent.ConcurrentHashMap<String, long[]> residentActivityCache =
             new java.util.concurrent.ConcurrentHashMap<>();
     private static final long RESIDENT_ACTIVITY_TTL_MS = 15L * 60 * 1000;
+    /**
+     * Players the API was asked about and did not return (opted out), id -> when asked. Kept apart from
+     * residentActivityCache on purpose: that one's readers take every entry as a date, and a sentinel
+     * there would turn into a purge in 1970. Without it, one opted-out player in a batch made the whole
+     * batch look uncached, so it was re-requested every time.
+     */
+    private final java.util.concurrent.ConcurrentHashMap<String, Long> absentPlayers =
+            new java.util.concurrent.ConcurrentHashMap<>();
 
     public EarthMcApiClient() {
         this.executor = Executors.newVirtualThreadPerTaskExecutor();
@@ -429,8 +437,15 @@ public class EarthMcApiClient {
         }
     }
 
-    /** Balance, outlaw count and founding time for one town, for the Towns leaderboards. */
-    public record TownRank(String name, double balance, int outlaws, long foundedMs) {}
+    /**
+     * One town from the full sweep: what the Towns leaderboards rank, plus what the Falling tab needs to
+     * judge it. The mayor's UUID is the key to their last-online date; open, capital and the active
+     * resident count decide which falling towns are worth a look. Same requests either way -- the extra
+     * fields are a wider template on batches the leaderboards already send.
+     */
+    public record TownRank(String name, double balance, int outlaws, long foundedMs,
+                           String mayorUuid, String mayorName, String nation,
+                           boolean open, boolean capital, int residents, int chunks) {}
 
     /**
      * Sweeps every town for the three fields the Towns leaderboards need.
@@ -463,7 +478,7 @@ public class EarthMcApiClient {
         JsonArray q = new JsonArray();
         batch.forEach(q::add);
         body.add("query", q);
-        template(body, "name", "stats", "timestamps");
+        template(body, "name", "stats", "timestamps", "mayor", "nation", "status");
         String json = null;
         for (int attempt = 0; attempt < 5 && json == null; attempt++) {
             if (attempt > 0) {
@@ -499,7 +514,30 @@ public class EarthMcApiClient {
             if (t.has("timestamps") && t.get("timestamps").isJsonObject()) {
                 founded = ts(t.getAsJsonObject("timestamps"), "registered");
             }
-            out.put(name.toLowerCase(java.util.Locale.ROOT), new TownRank(name, bal, outlaws, founded));
+            String mayorUuid = null, mayorName = null, nationName = null;
+            if (t.has("mayor") && t.get("mayor").isJsonObject()) {
+                JsonObject m = t.getAsJsonObject("mayor");
+                mayorUuid = str(m, "uuid", null);
+                mayorName = str(m, "name", null);
+            }
+            // Omitted, not nulled, for a nationless town -- the API leaves absent data out.
+            if (t.has("nation") && t.get("nation").isJsonObject()) {
+                nationName = str(t.getAsJsonObject("nation"), "name", null);
+            }
+            boolean open = false, capital = false;
+            if (t.has("status") && t.get("status").isJsonObject()) {
+                JsonObject so = t.getAsJsonObject("status");
+                open = bool(so, "isOpen");
+                capital = bool(so, "isCapital");
+            }
+            int residents = 0, chunks = 0;
+            if (t.has("stats") && t.get("stats").isJsonObject()) {
+                JsonObject st3 = t.getAsJsonObject("stats");
+                residents = intOf(st3, "numResidents", 0);   // the ACTIVE count -- see earthmc-api-resident-counts
+                chunks = intOf(st3, "numTownBlocks", 0);
+            }
+            out.put(name.toLowerCase(java.util.Locale.ROOT), new TownRank(name, bal, outlaws, founded,
+                    mayorUuid, mayorName, nationName, open, capital, residents, chunks));
         }
     }
 
@@ -944,6 +982,107 @@ public class EarthMcApiClient {
         }, executor);
     }
 
+    /** A town standing in ruin: its name, when it fell, and the Earth chunks it still holds. */
+    public record RuinedTown(String name, long ruinedAtMs, java.util.Set<Long> chunks) {}
+
+    /**
+     * Every town currently in ruin, with its claims, read straight from the API.
+     *
+     * <p>There is no server-side filter for this. {@code GET /v4/towns} is {@code TownyAPI.getTowns()}
+     * with nothing taken out, so ruined towns are listed alongside the rest, and only the full record
+     * says {@code status.isRuined}. But squaremap drops a town from the map the moment it falls, so a
+     * ruin is exactly a town the API lists and the map does not draw: the list minus the map is a
+     * short candidate set, and one templated POST per hundred of those settles it. Normally two
+     * requests in all.
+     *
+     * @param onMap         lower-case keys of every town the live map holds, across all worlds
+     * @param maxCandidates above this the difference is taken as a map that has not finished loading,
+     *                      and nothing is queried
+     * @return the ruins, possibly empty; null when the API could not be read in full, so the caller
+     *         can keep what it has rather than show a partial answer
+     */
+    public CompletableFuture<List<RuinedTown>> fetchRuinedTowns(java.util.Set<String> onMap, int maxCandidates) {
+        return CompletableFuture.supplyAsync(() -> {
+            if (onMap == null || onMap.isEmpty()) return null;
+            try {
+                String listJson = get(BASE + "/towns");
+                if (listJson == null) return null;
+                JsonElement root = JsonParser.parseString(listJson);
+                if (!root.isJsonArray()) return null;
+                List<String> candidates = new ArrayList<>();
+                for (JsonElement e : root.getAsJsonArray()) {
+                    if (!e.isJsonObject()) continue;
+                    String name = str(e.getAsJsonObject(), "name", null);
+                    if (name == null || name.isBlank()) continue;
+                    if (!onMap.contains(name.toLowerCase(java.util.Locale.ROOT))) candidates.add(name);
+                }
+                if (candidates.size() > maxCandidates) {
+                    LOGGER.warn("[TownyMap] Ruins: {} listed towns are missing from the map -- reading that"
+                            + " as a map still loading, not checking.", candidates.size());
+                    return null;
+                }
+
+                List<RuinedTown> out = new ArrayList<>();
+                for (int i = 0; i < candidates.size(); i += TOWN_QUERY_BATCH) {
+                    JsonObject body = new JsonObject();
+                    JsonArray q = new JsonArray();
+                    for (String n : candidates.subList(i, Math.min(candidates.size(), i + TOWN_QUERY_BATCH))) {
+                        q.add(n);
+                    }
+                    body.add("query", q);
+                    template(body, "name", "status", "timestamps", "coordinates");
+                    String json = post(BASE + "/towns", body.toString());
+                    // All or nothing: dropping one batch would make its ruins vanish until the next check.
+                    if (json == null) return null;
+                    JsonElement arr = JsonParser.parseString(json);
+                    if (!arr.isJsonArray()) return null;
+                    for (JsonElement el : arr.getAsJsonArray()) {
+                        if (!el.isJsonObject()) continue;
+                        RuinedTown r = parseRuinedTown(el.getAsJsonObject());
+                        if (r != null) out.add(r);
+                    }
+                }
+                return out;
+            } catch (RuntimeException e) {
+                LOGGER.warn("[TownyMap] Ruins: could not read the town list: {}", e.toString());
+                return null;
+            }
+        }, executor);
+    }
+
+    /** The ruin in one templated town record, or null when it is not ruined or holds no Earth claim. */
+    private static RuinedTown parseRuinedTown(JsonObject town) {
+        JsonElement statusEl = town.get("status");
+        if (statusEl == null || !statusEl.isJsonObject()) return null;
+        JsonElement ruined = statusEl.getAsJsonObject().get("isRuined");
+        if (ruined == null || !ruined.isJsonPrimitive() || !ruined.getAsBoolean()) return null;
+
+        String name = str(town, "name", null);
+        if (name == null || name.isBlank()) return null;
+
+        long ruinedAt = 0L;
+        JsonElement times = town.get("timestamps");
+        if (times != null && times.isJsonObject()) {
+            JsonElement at = times.getAsJsonObject().get("ruinedAt");
+            if (at != null && at.isJsonPrimitive()) ruinedAt = at.getAsLong();
+        }
+
+        JsonElement coordsEl = town.get("coordinates");
+        if (coordsEl == null || !coordsEl.isJsonObject()) return null;
+        JsonElement blocksEl = coordsEl.getAsJsonObject().get("townBlocks");
+        if (blocksEl == null || !blocksEl.isJsonArray()) return null;
+        JsonArray blocks = blocksEl.getAsJsonArray();
+        java.util.Set<Long> chunks = new java.util.HashSet<>(Math.max(16, blocks.size() * 2));
+        for (JsonElement b : blocks) {
+            if (!b.isJsonArray()) continue;
+            JsonArray pair = b.getAsJsonArray();
+            if (pair.size() < 2) continue;
+            chunks.add(chunkKey(pair.get(0).getAsInt(), pair.get(1).getAsInt()));
+        }
+        if (chunks.isEmpty()) return null;
+        return new RuinedTown(name, ruinedAt, chunks);
+    }
+
     /**
      * When this town becomes overclaimable, from its residents' purge dates.
      *
@@ -1106,6 +1245,131 @@ public class EarthMcApiClient {
     private static int tierIndexForBonus(int bonus) {
         for (int i = 0; i < BONUS_TIER_VALUE.length; i++) if (BONUS_TIER_VALUE[i] == bonus) return i;
         return -1;
+    }
+
+    /**
+     * Last online + 42 days for each of these players, keyed the way they were asked for -- UUID or
+     * name -- from the shared activity cache where it is fresh, and one /players request for the rest.
+     * Blocking: call it off the render thread. A player the API did not return (opted out) is absent.
+     *
+     * @param ids at most a batch's worth; the caller paces batches, since a whole-server sweep sent at
+     *            once would run straight into the 180/min limit
+     */
+    public java.util.Map<String, Long> removalDates(java.util.List<String> ids) {
+        long now = System.currentTimeMillis();
+        java.util.List<String> toFetch = new java.util.ArrayList<>();
+        for (String id : ids) {
+            long[] c = residentActivityCache.get(id);
+            if (c == null || now - c[1] >= RESIDENT_ACTIVITY_TTL_MS) toFetch.add(id);
+        }
+        if (!toFetch.isEmpty() && removalDatesBatch(toFetch, now) != null) {   // fills the cache by uuid and name
+            // Asked and not answered: remember it, so the next look at this batch can stay off the network.
+            for (String id : toFetch) if (!residentActivityCache.containsKey(id)) absentPlayers.put(id, now);
+        }
+        java.util.Map<String, Long> out = new java.util.HashMap<>();
+        for (String id : ids) {
+            long[] c = residentActivityCache.get(id);
+            if (c != null) out.put(id, c[0]);
+        }
+        return out;
+    }
+
+    /**
+     * removalDates without the network: the answer when every id is either fresh in the cache or known
+     * to be absent, else null. Lets a paced sweep skip both the request and its turn in the queue for a
+     * batch it already has.
+     */
+    public java.util.Map<String, Long> cachedRemovalDates(java.util.List<String> ids) {
+        long now = System.currentTimeMillis();
+        java.util.Map<String, Long> out = new java.util.HashMap<>();
+        for (String id : ids) {
+            long[] c = residentActivityCache.get(id);
+            if (c != null && now - c[1] < RESIDENT_ACTIVITY_TTL_MS) { out.put(id, c[0]); continue; }
+            Long absentAt = absentPlayers.get(id);
+            if (absentAt != null && now - absentAt < RESIDENT_ACTIVITY_TTL_MS) continue;
+            return null;
+        }
+        return out;
+    }
+
+    /** What a nation checkup needs from one town: who leads it, how it stands, who lives in it. */
+    public record CheckupInfo(String name, String mayorUuid, String mayorName, boolean open, boolean capital,
+                              boolean overclaimed, int chunks, int maxChunks, int residents, double balance,
+                              java.util.List<String> residentNames) {}
+
+    /**
+     * One batch (at most a hundred) of towns for a nation checkup, templated down to what it reads.
+     * Blocking, and unpaced -- the caller holds the pace. A batch that fails after its retries comes back
+     * empty rather than null, so the checkup carries on with the towns it did get.
+     */
+    public java.util.List<CheckupInfo> fetchCheckupTowns(java.util.List<String> names) {
+        java.util.List<CheckupInfo> out = new java.util.ArrayList<>();
+        if (names == null || names.isEmpty()) return out;
+        JsonObject body = new JsonObject();
+        JsonArray q = new JsonArray();
+        names.forEach(q::add);
+        body.add("query", q);
+        template(body, "name", "mayor", "status", "stats", "residents");
+        String json = null;
+        for (int attempt = 0; attempt < 3 && json == null; attempt++) {
+            if (attempt > 0) {
+                try { Thread.sleep(400L * attempt); }
+                catch (InterruptedException ie) { Thread.currentThread().interrupt(); return out; }
+            }
+            json = postGated(BASE + "/towns", body.toString());
+        }
+        if (json == null) return out;
+        JsonArray arr;
+        try { arr = JsonParser.parseString(json).getAsJsonArray(); }
+        catch (RuntimeException e) { return out; }
+        for (JsonElement el : arr) {
+            if (!el.isJsonObject()) continue;
+            JsonObject t = el.getAsJsonObject();
+            String name = str(t, "name", "");
+            if (name.isBlank()) continue;
+            String mayorUuid = null, mayorName = null;
+            if (t.has("mayor") && t.get("mayor").isJsonObject()) {
+                JsonObject m = t.getAsJsonObject("mayor");
+                mayorUuid = str(m, "uuid", null);
+                mayorName = str(m, "name", null);
+            }
+            boolean open = false, capital = false, overclaimed = false;
+            if (t.has("status") && t.get("status").isJsonObject()) {
+                JsonObject so = t.getAsJsonObject("status");
+                open = bool(so, "isOpen");
+                capital = bool(so, "isCapital");
+                // The server writes isOverClaimed; the published spec spells it isOverclaimed. Either counts.
+                overclaimed = bool(so, "isOverClaimed") || bool(so, "isOverclaimed");
+            }
+            int chunks = 0, maxChunks = -1, residents = 0;
+            double balance = 0;
+            if (t.has("stats") && t.get("stats").isJsonObject()) {
+                JsonObject st = t.getAsJsonObject("stats");
+                chunks = intOf(st, "numTownBlocks", 0);
+                maxChunks = intOf(st, "maxTownBlocks", -1);
+                residents = intOf(st, "numResidents", 0);
+                if (st.has("balance") && st.get("balance").isJsonPrimitive()) balance = st.get("balance").getAsDouble();
+            }
+            java.util.List<String> residentNames = new java.util.ArrayList<>();
+            if (t.has("residents") && t.get("residents").isJsonArray()) {
+                for (JsonElement r : t.getAsJsonArray("residents")) {
+                    if (r.isJsonObject()) {
+                        String rn = str(r.getAsJsonObject(), "name", null);
+                        if (rn != null && !rn.isBlank()) residentNames.add(rn);
+                    } else if (r.isJsonPrimitive()) {
+                        residentNames.add(r.getAsString());
+                    }
+                }
+            }
+            out.add(new CheckupInfo(name, mayorUuid, mayorName, open, capital, overclaimed, chunks, maxChunks,
+                    residents, balance, java.util.List.copyOf(residentNames)));
+        }
+        return out;
+    }
+
+    /** When a raw 42-day mark actually takes effect: the next EarthMC new day after it (see countdownTo). */
+    public static long newDayAfter(long rawMs) {
+        return countdownTo(rawMs, rawMs).dropAtMs();
     }
 
     /** Each resident's removal date = (lastOnline, or now if online) + 42 days. Returns the dates for the

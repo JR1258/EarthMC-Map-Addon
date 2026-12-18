@@ -291,6 +291,64 @@ public class SquaremapApiClient {
         return townsByWorld.getOrDefault(world, List.of());
     }
 
+    /** One world's towns from the live map, whether or not an archive snapshot is being shown. */
+    public List<TownData> getLiveTowns(String world) {
+        return townsByWorld.getOrDefault(world, List.of());
+    }
+
+    /** Lower-case keys of every town the live map holds, across every world loaded. */
+    public Set<String> liveTownKeys() {
+        Set<String> out = new HashSet<>();
+        for (List<TownData> towns : townsByWorld.values()) {
+            for (TownData t : towns) out.add(t.key());
+        }
+        return out;
+    }
+
+    /** One world's live towns plus the ruins kept for it -- see {@link #getRenderTowns(String)}. */
+    public List<TownData> getRenderTowns() { return getRenderTowns(TownyMapMod.activeWorldKey()); }
+
+    private record RenderTowns(List<TownData> live, int ruinVersion, List<TownData> combined) {}
+    private final Map<String, RenderTowns> renderTownsCache = new ConcurrentHashMap<>();
+
+    /**
+     * The towns to DRAW for one world: the ruins, then the live list.
+     *
+     * <p>Deliberately separate from {@link #getTowns(String)}, which stays the live map and nothing
+     * else -- search, the town cards, the chunk counter and the hover readout all run off that, and a
+     * ruin is not a town you can visit, join or count against a nation.
+     *
+     * <p>Ruins come FIRST so they draw underneath: if someone has claimed over one since the last check,
+     * the living claim wins the pixel.
+     *
+     * <p>The combined list is memoised on the identity of the live list and the ruin version, because
+     * both the world map's tile cache and the minimap's visible-render cache test identity to decide
+     * whether to re-bake. Returning a fresh list per frame would rebuild every tile, every frame.
+     */
+    public List<TownData> getRenderTowns(String world) {
+        List<TownData> live = getTowns(world);
+        // An archive snapshot is one moment in the past; ruins are what is falling now. Mixing them
+        // would put today's grey over a map from April.
+        if (archiveTowns != null) return live;
+        // Version BEFORE the list. publish() swaps the list and then bumps the version, so reading in
+        // this order can only ever pair a new list with an old version -- which the next frame sees as
+        // a mismatch and rebuilds. The other order could pair the OLD list with the NEW version and
+        // cache it as current, leaving stale ruins up until the set next changed.
+        int ruinVersion = RuinedTownTracker.version();
+        List<TownData> ruins = RuinedTownTracker.ruinedFor(world);
+        if (ruins.isEmpty()) return live;
+        RenderTowns cached = renderTownsCache.get(world);
+        if (cached != null && cached.live() == live && cached.ruinVersion() == ruinVersion) {
+            return cached.combined();
+        }
+        ArrayList<TownData> out = new ArrayList<>(live.size() + ruins.size());
+        out.addAll(ruins);
+        out.addAll(live);
+        List<TownData> combined = List.copyOf(out);
+        renderTownsCache.put(world, new RenderTowns(live, ruinVersion, combined));
+        return combined;
+    }
+
     /**
      * Replaces one town's outline with the shape the API reports, leaving everything else about the
      * town alone. The map is the source of truth for every town but this one, and reverts to being so

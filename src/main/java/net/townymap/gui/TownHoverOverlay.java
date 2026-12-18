@@ -36,14 +36,26 @@ public final class TownHoverOverlay {
         TextRenderer tr = mc.textRenderer;
 
         List<String> lines = new ArrayList<>(4);
-        // Title mirrors the right-click popup: "Town (Nation)" / "Town (Capital of Nation)"; bare town if none.
-        String nation = nationLabel(details, mapNation);
-        String title = "§f§l" + town.name();
-        if (!nation.isBlank()) title += " §7§l(" + nation + ")";
-        lines.add(title);
-        lines.add("§7Mayor: §f" + mayor(details, mapMayor));
-        lines.add("§7Chunks: §f" + chunks(town, details, mapChunks));
-        lines.add("§8Right-click for more info");
+        if (net.townymap.api.RuinedTownTracker.isRuin(net.townymap.TownyMapMod.WORLD_OVERWORLD, town.key())) {
+            // A ruin. EarthMC's map has dropped it, so there is no popup to take a mayor or nation from
+            // -- and the mayor Towny gave it is an NPC anyway. What a reader wants is that it fell, and
+            // when. The size comes from the outline, which was traced from the API's own chunk list, so
+            // it is the exact claim count rather than an estimate.
+            String fell = net.townymap.api.RuinedTownTracker.fellAgo(town.key());
+            lines.add("§f§l" + town.name());
+            lines.add("§cRuined" + (fell.isEmpty() ? "" : " §7- " + fell));
+            lines.add("§7Chunks: §f" + town.approximateChunks());
+            lines.add("§8Right-click for more info");
+        } else {
+            // Title mirrors the right-click popup: "Town (Nation)" / "Town (Capital of Nation)"; bare town if none.
+            String nation = nationLabel(details, mapNation);
+            String title = "§f§l" + town.name();
+            if (!nation.isBlank()) title += " §7§l(" + nation + ")";
+            lines.add(title);
+            lines.add("§7Mayor: §f" + mayor(details, mapMayor));
+            lines.add("§7Chunks: §f" + chunks(town, details, mapChunks));
+            lines.add("§8Right-click for more info");
+        }
 
         int maxW = 0;
         for (String line : lines) maxW = Math.max(maxW, tr.getWidth(line));
@@ -91,6 +103,25 @@ public final class TownHoverOverlay {
         }
         cachedHit = hit;
         return hit;
+    }
+
+    /**
+     * The town in {@code towns} containing this point, by a plain scan -- for short lists, like the
+     * ruins, that must not go through {@link #townAt}.
+     *
+     * <p>townAt keeps ONE spatial index, keyed on the identity of the list it was last given, plus a
+     * per-block hit cache. Asking it about a second list rebuilds the whole index for that list, and
+     * the next hover frame rebuilds it back for the live one -- 5,800 towns re-indexed twice per click.
+     * The block cache is reset by each rebuild, so it would not lie, but the churn buys nothing: a
+     * bounding-box check over a few dozen ruins is already cheaper than one cell lookup's setup.
+     */
+    public static TownData townAtUnindexed(double worldX, double worldZ, List<TownData> towns) {
+        if (towns == null) return null;
+        for (TownData town : towns) {
+            if (!town.intersectsWorld(worldX, worldX, worldZ, worldZ)) continue;
+            if (contains(town, worldX, worldZ)) return town;
+        }
+        return null;
     }
 
     private static void rebuildSpatialIndex(List<TownData> towns) {

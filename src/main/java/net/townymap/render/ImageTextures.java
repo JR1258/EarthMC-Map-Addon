@@ -23,7 +23,7 @@ import java.util.function.Supplier;
  * the upload happens here, once, and the provider only ever hands the result back.
  *
  * <p>Each former {@code DynamicTexture} subclass existed solely to override the sampler, which
- * {@code TextureResources.from2dImage} now takes directly -- hence the two named samplers below
+ * {@code TextureResources.from2dImage} now takes directly -- hence the named samplers below
  * instead of three near-identical subclasses.
  */
 public final class ImageTextures {
@@ -45,6 +45,25 @@ public final class ImageTextures {
         return RenderSystem.getSamplerCache().getSampler(
                 AddressMode.CLAMP_TO_EDGE, AddressMode.CLAMP_TO_EDGE,
                 FilterMode.NEAREST, FilterMode.NEAREST, false);
+    }
+
+    /**
+     * Clamped, sharp when enlarged and smoothed when shrunk: for the map imagery, which is drawn at any
+     * zoom. This is how Xaero draws its own terrain.
+     *
+     * <p>Zoomed out, one screen pixel covers several tile pixels. Nearest sampling keeps one of those and
+     * drops the rest, which shows up as grain and flickers while the map is dragged.
+     *
+     * <p>The mipmap flag has to stay on although a tile has only one level. With it off the game caps the
+     * LOD at 0, OpenGL applies that cap before it chooses between the two filters, and every tile then
+     * counts as enlarged -- so the first filter would never be used.
+     */
+    public static GpuSampler crispWhenEnlarged() {
+        return RenderSystem.getSamplerCache().getSampler(
+                AddressMode.CLAMP_TO_EDGE, AddressMode.CLAMP_TO_EDGE,
+                FilterMode.LINEAR,    // shrunk
+                FilterMode.NEAREST,   // enlarged
+                true);
     }
 
     /** Registers {@code image} under {@code id} with the sampler vanilla picks for a plain 2D image. */

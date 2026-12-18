@@ -238,6 +238,11 @@ public final class TownInfoOverlay {
             return lines;
         }
 
+        // A ruin's card is the API's record of a town nobody leads any more. Three rows read differently
+        // because of it, so the question is asked once here.
+        String ruinKey = d.townName().toLowerCase(java.util.Locale.ROOT);
+        boolean ruined = net.townymap.api.RuinedTownTracker.isRuin(TownyMapMod.WORLD_OVERWORLD, ruinKey);
+
         // Title — the nation name (in parens) is a clickable nation search.
         // Capital towns read "(Capital of <nation>)" instead of just "(<nation>)".
         if (d.nationName().isEmpty()) {
@@ -245,6 +250,12 @@ public final class TownInfoOverlay {
         } else {
             String capPrefix = isNationCapital(d, nationDetails) ? "Capital of " : "";
             lines.add(InfoRow.link("§f§l" + d.townName() + " §7§l(" + capPrefix, d.nationName(), "§7§l)", "nation"));
+        }
+
+        // Straight under the name, before anything that would otherwise read as a living town.
+        if (ruined) {
+            String fell = net.townymap.api.RuinedTownTracker.fellAgo(ruinKey);
+            lines.add(InfoRow.text("§cRuined" + (fell.isEmpty() ? "" : " §7- " + fell)));
         }
 
         // Board — wrapped to a sane width and capped, so a long board can't blow the popup out to the whole
@@ -262,8 +273,13 @@ public final class TownInfoOverlay {
         // gold) isn't in the archive, so it's omitted rather than shown as a misleading zero.
         boolean archive = TownyMapMod.isArchiveMode();
 
-        // Mayor name → clickable player search.
-        lines.add(InfoRow.link("§7Mayor: §f§l", d.mayor(), "", "player"));
+        // Mayor name → clickable player search. Not for a ruin: Towny hands it to an NPC ("NPC84"), and
+        // a link would search for a player who does not exist.
+        if (ruined) {
+            lines.add(InfoRow.text("§7Mayor: §8" + d.mayor()));
+        } else {
+            lines.add(InfoRow.link("§7Mayor: §f§l", d.mayor(), "", "player"));
+        }
         // "claimed / max chunks" using EarthMC's own claim max (stats.maxTownBlocks), which already
         // accounts for residents + bonus blocks + nation bonus. Over-limit is highlighted in red.
         if (!TownyMapMod.viewingEarth()) {
@@ -280,7 +296,9 @@ public final class TownInfoOverlay {
         } else if (archive) {
             // The archive has no claim limit, but the claimed count is derived from the snapshot's claim polygon.
             lines.add(InfoRow.text("§7Size: §f§l" + d.numChunks() + " chunks"));
-        } else if (d.maxChunks() > 0) {
+        } else if (d.maxChunks() > 0 && !ruined) {
+            // Not for a ruin: with its residents gone its limit collapses to the bonus blocks, so every
+            // ruin would read as a red overclaim -- true by Towny's arithmetic, and meaningless.
             boolean overLimit = d.isOverClaimed() || d.numChunks() > d.maxChunks();
             String sizeColor = overLimit ? "§c§l" : "§f§l";
             lines.add(InfoRow.text("§7Size: " + sizeColor + d.numChunks() + " / " + d.maxChunks() + " chunks"));

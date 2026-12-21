@@ -1,5 +1,6 @@
 package net.townymap.mixin;
 
+import com.llamalad7.mixinextras.injector.ModifyExpressionValue;
 import com.mojang.blaze3d.platform.InputConstants;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.renderer.RenderPipelines;
@@ -117,6 +118,10 @@ public abstract class MixinGuiMap {
     )
     private void onBeforePlayerArrow(GuiGraphicsExtractor ctx, int mouseX, int mouseY,
                                      float delta, CallbackInfo ci) {
+        drawMapSurface(ctx, mouseX, mouseY, delta);
+    }
+
+    private void drawMapSurface(GuiGraphicsExtractor ctx, int mouseX, int mouseY, float delta) {
         // Clear the search bar when the map is reopened (new GuiMap instance) or panned. Tracked on the
         // raw camera every frame, regardless of dimension. jumpTo() suppresses the next pan-clear so that
         // centre-on-select doesn't wipe the bar.
@@ -144,8 +149,10 @@ public abstract class MixinGuiMap {
             if (mapScale > 0) {
                 double worldX = (mouseX - w / 2.0) / mapScale + camX;
                 double worldZ = (mouseY - h / 2.0) / mapScale + camZ;
-                TownyMapMod.renderHoveredWorldMapChunk(ctx, camX, camZ, mapScale, w, h, worldX, worldZ);
-                TownyMapMod.renderChunkCounter(ctx, camX, camZ, mapScale, w, h, worldX, worldZ);
+                if (!townymap$uiHidden) {
+                    TownyMapMod.renderHoveredWorldMapChunk(ctx, camX, camZ, mapScale, w, h, worldX, worldZ);
+                    TownyMapMod.renderChunkCounter(ctx, camX, camZ, mapScale, w, h, worldX, worldZ);
+                }
             }
             ctx.extractDeferredElements(mouseX, mouseY, delta);
             clearDepthForXaeroArrowIfAvailable();
@@ -153,6 +160,44 @@ public abstract class MixinGuiMap {
         } catch (Exception e) {
             logOnce(MAP_SURFACE_ERROR_LOGGED, "Failed to render world-map surface overlay", e);
         }
+    }
+
+    /** Xaero's hidden-UI mode, which F1 toggles on the map. Always false on a Xaero that has none. */
+    @org.spongepowered.asm.mixin.Unique
+    private boolean townymap$uiHidden = false;
+
+    /**
+     * Keeps the map drawn while Xaero's UI is hidden.
+     *
+     * <p>F1 is meant to leave just the map, but in that mode Xaero skips the arrow block that
+     * onBeforePlayerArrow is anchored in and never calls renderPreDropdown, so the imagery, claims and
+     * players all went away with the buttons. The mode is static, so they stayed gone when the map was
+     * reopened. The map is drawn from the check that skips the arrow instead, without any of our own UI.
+     *
+     * <p>The slice picks that one check out of the many reads of the field. The value is taken from the
+     * check rather than shadowed because the field only exists since Xaero's World Map 1.42.
+     */
+    @ModifyExpressionValue(require = 0, remap = false, method = "extractRenderState",
+            slice = @Slice(
+                    from = @At(value = "INVOKE", target = "Lxaero/map/MapProcessor;isFootstepsConfig()Z"),
+                    to = @At(value = "FIELD", opcode = Opcodes.GETSTATIC,
+                            target = "Lxaero/map/common/config/option/WorldMapProfiledConfigOptions;"
+                                   + "ARROW:Lxaero/lib/common/config/option/BooleanConfigOption;")),
+            at = @At(value = "FIELD", opcode = Opcodes.GETSTATIC,
+                    target = "Lxaero/map/gui/GuiMap;hiddenUI:Z"))
+    private boolean townymap$drawMapWithHiddenUi(boolean hidden, GuiGraphicsExtractor ctx, int mouseX, int mouseY, float delta) {
+        townymap$uiHidden = hidden;
+        if (!hidden) return false;
+        drawMapSurface(ctx, mouseX, mouseY, delta);
+        if (TownyMapMod.isAccessBlocked()) return true;
+        noteCamera();
+        try {
+            drawMapMarkers(ctx);
+            TownyMapMod.captureMapScreenshotIfArmed();
+        } catch (Exception e) {
+            logOnce(RENDER_ERROR_LOGGED, "Failed to render Xaero world-map overlay", e);
+        }
+        return true;
     }
 
     // "World Map Overview": lower Xaero's world-map zoom-out floor (the 0.0625 clamp) so you can zoom
@@ -232,10 +277,7 @@ public abstract class MixinGuiMap {
         TownyMapMod.noteWorldMapInjectAlive();
         if (TownyMapMod.isAccessBlocked()) return;
         applyPendingRecentre();
-        // Remember where the camera is left in this world so switching back returns to it rather than
-        // to the claim centre every time.
-        double camScale = TownyMapMod.worldMapCoordinateScale();
-        TownyMapMod.noteWorldMapCamera(cameraX * camScale, cameraZ * camScale);
+        noteCamera();
         // Freshness line goes HERE, not in the overlay inject: the squaremap tiles are drawn after that
         // one and painted straight over it, so the line vanished whenever the layer was switched on.
         // renderPreDropdown runs late enough to sit on top of everything. Screen-space at a fixed Y, so
@@ -262,24 +304,7 @@ public abstract class MixinGuiMap {
             Minecraft mc = Minecraft.getInstance();
             int w = mc.getWindow().getGuiScaledWidth();
             int h = mc.getWindow().getGuiScaledHeight();
-            // Player dots here (not in the tile batch of onBeforePlayerArrow): the tiles are already flushed,
-            // so the dots render on top of them and stop "blinking" behind async tile rebuilds at zoom-out.
-            double dimMul = TownyMapMod.worldMapOverlayScale();
-            if (dimMul > 0.0) {
-                double guiScale = (screenScale > 0) ? scale / screenScale : scale;
-                double mapScale = guiScale / dimMul;
-                TownyMapMod.renderWorldMapLatePass(ctx, cameraX * dimMul, cameraZ * dimMul, mapScale, w, h);
-            }
-            // Xaero's waypoints, over our layer. Xaero draws them into its own vertex buffers, which are
-            // flushed during this render call, while everything we draw is recorded into GuiRenderState
-            // and composited after it -- so our layer covers them wherever it is injected, and the only
-            // way they survive is for us to draw them too. Xaero's own camera and scale: the waypoint
-            // coordinates are in that space, and re-deriving them through the overlay's would only be a
-            // chance to get it wrong.
-            double xaeroScale = (screenScale > 0) ? scale / screenScale : scale;
-            if (xaeroScale > 0.0) {
-                TownyMapMod.renderWorldMapWaypoints(ctx, cameraX, cameraZ, xaeroScale, w, h);
-            }
+            drawMapMarkers(ctx);
             // A clean map screenshot skips our own chrome for the frame, so the capture is just the map.
             if (!TownyMapMod.hideChromeForScreenshot()) {
                 double[] world = overlayWorldFromScreen(mouseX, mouseY, w, h);
@@ -295,6 +320,38 @@ public abstract class MixinGuiMap {
             TownyMapMod.captureMapScreenshotIfArmed();
         } catch (Exception e) {
             logOnce(RENDER_ERROR_LOGGED, "Failed to render Xaero world-map overlay", e);
+        }
+    }
+
+    private void noteCamera() {
+        // Remember where the camera is left in this world so switching back returns to it rather than
+        // to the claim centre every time.
+        double camScale = TownyMapMod.worldMapCoordinateScale();
+        TownyMapMod.noteWorldMapCamera(cameraX * camScale, cameraZ * camScale);
+    }
+
+    /** What belongs to the map itself rather than to our UI: players, join ranges, waypoints. */
+    private void drawMapMarkers(GuiGraphicsExtractor ctx) {
+        Minecraft mc = Minecraft.getInstance();
+        int w = mc.getWindow().getGuiScaledWidth();
+        int h = mc.getWindow().getGuiScaledHeight();
+        // Player dots here (not in the tile batch of onBeforePlayerArrow): the tiles are already flushed,
+        // so the dots render on top of them and stop "blinking" behind async tile rebuilds at zoom-out.
+        double dimMul = TownyMapMod.worldMapOverlayScale();
+        if (dimMul > 0.0) {
+            double guiScale = (screenScale > 0) ? scale / screenScale : scale;
+            double mapScale = guiScale / dimMul;
+            TownyMapMod.renderWorldMapLatePass(ctx, cameraX * dimMul, cameraZ * dimMul, mapScale, w, h);
+        }
+        // Xaero's waypoints, over our layer. Xaero draws them into its own vertex buffers, which are
+        // flushed during this render call, while everything we draw is recorded into GuiRenderState
+        // and composited after it -- so our layer covers them wherever it is injected, and the only
+        // way they survive is for us to draw them too. Xaero's own camera and scale: the waypoint
+        // coordinates are in that space, and re-deriving them through the overlay's would only be a
+        // chance to get it wrong.
+        double xaeroScale = (screenScale > 0) ? scale / screenScale : scale;
+        if (xaeroScale > 0.0) {
+            TownyMapMod.renderWorldMapWaypoints(ctx, cameraX, cameraZ, xaeroScale, w, h);
         }
     }
 
@@ -435,6 +492,7 @@ public abstract class MixinGuiMap {
     private void onMouseClicked(MouseButtonEvent click, boolean bl,
                                 CallbackInfoReturnable<Boolean> cir) {
         if (TownyMapMod.isAccessBlocked()) return;   // let Xaero handle it as if we were not installed
+        if (townymap$uiHidden) return;   // none of our UI is on screen to be used
         try {
             int button = click.buttonInfo().button();
             // Swallow 26.2's phantom left-click that trails every right-click (else it dismisses the popup).
@@ -605,6 +663,7 @@ public abstract class MixinGuiMap {
     private void onMouseScrolled(double mouseX, double mouseY, double horizontal, double vertical,
                                  CallbackInfoReturnable<Boolean> cir) {
         if (TownyMapMod.isAccessBlocked()) return;   // let Xaero handle it as if we were not installed
+        if (townymap$uiHidden) return;   // none of our UI is on screen to be used
         try {
             Minecraft mc = Minecraft.getInstance();
             int sw = mc.getWindow().getGuiScaledWidth();
@@ -644,6 +703,7 @@ public abstract class MixinGuiMap {
                     return;
                 }
             }
+            if (townymap$uiHidden) return;   // none of our UI is on screen to be used
             if (input.key() == InputConstants.KEY_ESCAPE && TownyMapMod.onPlanningEscape()) {
                 cir.setReturnValue(true);
                 return;
@@ -660,6 +720,7 @@ public abstract class MixinGuiMap {
 
     @Inject(require = 0, method = "charTyped", at = @At("HEAD"), remap = false, cancellable = true)
     private void onCharTyped(CharacterEvent input, CallbackInfoReturnable<Boolean> cir) {
+        if (townymap$uiHidden) return;   // none of our UI is on screen to be used
         try {
             if (!input.isAllowedChatCharacter()) return;
             boolean consumed = false;

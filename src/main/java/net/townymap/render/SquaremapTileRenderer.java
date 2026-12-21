@@ -613,7 +613,7 @@ final class SquaremapTileRenderer {
                     client.getTextureManager().release(old);
                 }
                 DynamicTexture texture =
-                        new SmoothTileTexture(() -> "TownyMap squaremap tile " + key, loaded.image());
+                        new CrispTileTexture(() -> "TownyMap squaremap tile " + key, loaded.image());
                 client.getTextureManager().register(id, texture);
                 textures.put(key, id);
                 textureLoadedAt.put(key, System.currentTimeMillis());
@@ -1028,15 +1028,25 @@ final class SquaremapTileRenderer {
         }
     }
 
-    private static final class SmoothTileTexture extends DynamicTexture {
-        private SmoothTileTexture(java.util.function.Supplier<String> name, NativeImage image) {
+    /**
+     * Map tile: sharp squares when enlarged, smoothed when shrunk, which is how Xaero draws its own terrain.
+     *
+     * <p>Zoomed out, one screen pixel covers several tile pixels. Nearest sampling keeps one of those and
+     * drops the rest, which shows up as grain and flickers while the map is dragged.
+     *
+     * <p>The mipmap flag has to stay on although a tile has only one level. With it off the game caps the
+     * LOD at 0, OpenGL applies that cap before it chooses between the two filters, and every tile then
+     * counts as enlarged -- so the first filter would never be used.
+     */
+    private static final class CrispTileTexture extends DynamicTexture {
+        private CrispTileTexture(java.util.function.Supplier<String> name, NativeImage image) {
             super(name, image);
             this.sampler = RenderSystem.getSamplerCache().getSampler(
                     AddressMode.CLAMP_TO_EDGE,
                     AddressMode.CLAMP_TO_EDGE,
-                    FilterMode.LINEAR,
-                    FilterMode.LINEAR,
-                    false);
+                    FilterMode.LINEAR,    // shrunk
+                    FilterMode.NEAREST,   // enlarged
+                    true);
         }
     }
 }

@@ -611,7 +611,7 @@ final class SquaremapTileRenderer {
                     client.getTextureManager().release(old);
                 }
                 ImageTextures.register(client, id, () -> "TownyMap squaremap tile " + key,
-                        loaded.image(), ImageTextures.smooth());
+                        loaded.image(), ImageTextures.mapTile());
                 textures.put(key, id);
                 textureLoadedAt.put(key, System.currentTimeMillis());
                 failedAt.remove(key);

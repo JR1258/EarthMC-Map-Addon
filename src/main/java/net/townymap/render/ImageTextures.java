@@ -47,6 +47,22 @@ public final class ImageTextures {
                 FilterMode.NEAREST, FilterMode.NEAREST, false);
     }
 
+    /**
+     * Map tile: sharp squares when enlarged, smoothed when shrunk, which is how Xaero draws its own terrain.
+     *
+     * <p>Zoomed out, one screen pixel covers several tile pixels. Nearest sampling keeps one of those and
+     * drops the rest, which shows up as grain and flickers while the map is dragged.
+     *
+     * <p>The mipmap flag has to stay on although a tile has only one level. With it off the game caps the
+     * LOD at 0, OpenGL applies that cap before it chooses between the two filters, and every tile then
+     * counts as enlarged -- so the first filter would never be used.
+     */
+    public static GpuSampler mapTile() {
+        return RenderSystem.getSamplerCache().getSampler(
+                AddressMode.CLAMP_TO_EDGE, AddressMode.CLAMP_TO_EDGE,
+                FilterMode.LINEAR, FilterMode.NEAREST, true);
+    }
+
     /** Registers {@code image} under {@code id} with the sampler vanilla picks for a plain 2D image. */
     public static void register(Minecraft client, Identifier id, Supplier<String> name, NativeImage image) {
         client.getTextureManager().registerProvider(id,

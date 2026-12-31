@@ -52,7 +52,9 @@ public final class XaeroWaypointBridge {
                 true,
                 false
         );
-        waypoint.setOneoffDestination(true);
+        // No setOneoffDestination(true) any more: Xaero deprecated it, and all it does now is turn a
+        // NORMAL waypoint into a DESTINATION one -- which this already is, so the call changed nothing.
+        // isOneoffDestination() reads the purpose, and the purpose is what makes Xaero remove it on arrival.
         set.add(waypoint, true);
         return true;
     }

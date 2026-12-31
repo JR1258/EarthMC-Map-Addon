@@ -89,6 +89,23 @@ public class TownyMapMod implements ClientModInitializer {
     private static double lastWorldMapScale = Double.NaN;
     private static long worldMapMovingUntilMs = 0;
     private static final Map<String, TownPopupData> townDetailsCache = new ConcurrentHashMap<>();
+    /**
+     * key -> when that card was fetched, this session. A card read back from disk has no entry and so
+     * counts as stale: it is still shown at once, but the next time the town is in view it is asked
+     * for again. Before this, a cached card was never refreshed by anything but a right-click on that
+     * town -- the Public, Open and Overclaim modes, the m: filters and the hover all showed whatever
+     * the API said the first time, weeks ago in some cases, and the cache carried it across sessions.
+     */
+    private static final Map<String, Long> townDetailsAt = new ConcurrentHashMap<>();
+    /** How long a fetched card is trusted before a town in view is asked for again. */
+    private static final long TOWN_DETAIL_TTL_MS = 30L * 60 * 1000;
+    /** How long to leave a town the API did not return, or a batch that failed, before asking again. */
+    private static final long TOWN_DETAIL_MISS_RETRY_MS = 5L * 60 * 1000;
+    /** Moves on every change to the card cache, so the map modes re-scan when a card is replaced. */
+    private static final java.util.concurrent.atomic.AtomicInteger townDetailsVersion =
+            new java.util.concurrent.atomic.AtomicInteger();
+    /** Moves when an archive opens or closes and the cache is swapped; a fetch from before is stale. */
+    private static volatile int townDetailsGeneration = 0;
     private static final Set<String> townDetailsLoading = ConcurrentHashMap.newKeySet();
     private static final Map<String, Long> townDetailsDeferredAt = new ConcurrentHashMap<>();
     // On-demand per-resident last-login lookups, kept OFF the mass fetches. Nations only now: the
@@ -98,6 +115,15 @@ public class TownyMapMod implements ClientModInitializer {
     private static final Map<String, Integer> nationActiveCache = new ConcurrentHashMap<>();
     private static final Map<String, NationBonusProjection> nationBonusProjCache = new ConcurrentHashMap<>();
     private static final Map<String, net.townymap.model.TownOverclaimProjection> townOverclaimCache = new ConcurrentHashMap<>();
+    /**
+     * key -> when the cached projection stops being trusted. A lookup that FAILED used to be cached
+     * exactly like an answer, for the rest of the session: one refused request and that nation's bonus
+     * drop or that town's overclaim date never appeared again until a restart. Now a failure is retried
+     * after two minutes, and an answer -- which drifts as residents log on and off -- after thirty.
+     */
+    private static final Map<String, Long> nationBonusProjUntil = new ConcurrentHashMap<>();
+    private static final Map<String, Long> townOverclaimUntil = new ConcurrentHashMap<>();
+    private static final long PROJECTION_TTL_MS = 30L * 60 * 1000, PROJECTION_RETRY_MS = 2L * 60 * 1000;
     private static final Set<String> townOverclaimLoading = ConcurrentHashMap.newKeySet();
     private static final Set<String> nationBonusProjLoading = ConcurrentHashMap.newKeySet();
     private static final AtomicBoolean townDetailsSaveScheduled = new AtomicBoolean(false);
@@ -172,8 +198,25 @@ public class TownyMapMod implements ClientModInitializer {
         ClientReceiveMessageEvents.GAME.register(TownyMapMod::onGameMessage);
         net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents.END_CLIENT_TICK
                 .register(c -> { net.townymap.integration.ShopWaypoints.tick(); tickApiKeyCapture(); });
+        // The last-seen history and the town cards are written on a delay; without this, whatever
+        // changed in the last minute before quitting was lost.
+        net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientLifecycleEvents.CLIENT_STOPPING
+                .register(c -> onClientStopping());
 
         LOGGER.info("TownyMap Addon ready; map refreshes are deferred until map/minimap rendering is active ({})", config.squaremapBaseUrl);
+    }
+
+    private static void onClientStopping() {
+        try {
+            if (apiClient != null) apiClient.stop();   // saves the player history, then stops its threads
+        } catch (RuntimeException e) {
+            LOGGER.warn("[TownyMap] Could not save the player history on the way out: {}", e.toString());
+        }
+        try {
+            saveTownDetailsCacheNow();
+        } catch (RuntimeException e) {
+            LOGGER.warn("[TownyMap] Could not save the town cache on the way out: {}", e.toString());
+        }
     }
 
     private static void onCommandSent(String command) {
@@ -406,6 +449,10 @@ public class TownyMapMod implements ClientModInitializer {
 
     private static volatile net.townymap.model.TownFullData selfTownFull = null;
     private static volatile String selfTownFetching = null;
+    /** When the own-town lookup was last started. Stamped on the attempt: the dashboard asks every frame. */
+    private static volatile long selfTownAttemptAt = 0L;
+    private static volatile boolean selfTownLoading = false;
+    private static final long SELF_TOWN_RETRY_MS = 60_000L, SELF_TOWN_REFRESH_MS = 10L * 60 * 1000;
 
     /**
      * Your own town's full record, so the dashboard can show EarthMC's own numTownBlocks/maxTownBlocks
@@ -416,12 +463,24 @@ public class TownyMapMod implements ClientModInitializer {
         EarthMcPlayerData self = selfPlayer();
         if (self == null || self.townName() == null || self.townName().isBlank()) return null;
         String town = self.townName();
-        if (selfTownFull != null && town.equalsIgnoreCase(selfTownFull.name())) return selfTownFull;
-        if (earthMcApi != null && !town.equalsIgnoreCase(selfTownFetching)) {
+        net.townymap.model.TownFullData have = selfTownFull;
+        boolean current = have != null && town.equalsIgnoreCase(have.name());
+        // Asked again a minute after a failure, and every ten minutes once it has worked. It used to be
+        // asked once per town per session, so a lookup that failed -- no key yet, a blip, a refusal --
+        // left the dashboard without your town's allowance until the game restarted.
+        long now = System.currentTimeMillis();
+        long wait = current ? SELF_TOWN_REFRESH_MS : SELF_TOWN_RETRY_MS;
+        boolean due = !town.equalsIgnoreCase(selfTownFetching) || now - selfTownAttemptAt >= wait;
+        if (earthMcApi != null && due && !selfTownLoading) {
             selfTownFetching = town;
-            earthMcApi.fetchTownFull(town).thenAccept(d -> { if (d != null) selfTownFull = d; });
+            selfTownAttemptAt = now;
+            selfTownLoading = true;
+            earthMcApi.fetchTownFull(town).whenComplete((d, error) -> {
+                if (d != null) selfTownFull = d;
+                selfTownLoading = false;
+            });
         }
-        return null;
+        return current ? have : null;
     }
 
     private static void rememberPendingClaim() {
@@ -794,7 +853,11 @@ public class TownyMapMod implements ClientModInitializer {
     private static volatile boolean allianceLoading = false;
     private static volatile long allianceLoadedMs = 0;
     private static volatile int allianceDataVersion = 0;
-    private static final long ALLIANCE_REFRESH_MS = 300_000L;
+    /** The blocs change a few times a week; every five minutes cost 18 requests a time and was refused
+     *  on 10 of 13 refreshes in one evening (2026-12-31). */
+    private static final long ALLIANCE_REFRESH_MS = 1_800_000L;
+    /** Not before this, whatever else says: the source's own Retry-After on its last refusal. */
+    private static volatile long allianceNotBeforeMs = 0L;
     private static final long ALLIANCE_RETRY_MIN_MS = 30_000L;
     private static final long ALLIANCE_RETRY_MAX_MS = 600_000L;
     /** How long to wait after a failed load, doubling each time it keeps failing. */
@@ -1039,15 +1102,21 @@ public class TownyMapMod implements ClientModInitializer {
      */
     public static void ensureAllianceData() {
         if (allianceLoading) return;
+        long now = System.currentTimeMillis();
+        if (now < allianceNotBeforeMs) return;
         long wait = allianceDataVersion > 0 ? ALLIANCE_REFRESH_MS : allianceRetryMs;
-        if (allianceLoadedMs > 0 && System.currentTimeMillis() - allianceLoadedMs < wait) return;
+        if (allianceLoadedMs > 0 && now - allianceLoadedMs < wait) return;
         allianceLoading = true;
-        java.util.concurrent.CompletableFuture.runAsync(() -> {
+        // Its own virtual thread: the fetch is paced and takes a quarter of a minute, which is no way
+        // to occupy a worker of the common pool that everything else's callbacks run on.
+        Thread.ofVirtual().name("TownyMap-Alliances").start(() -> {
             List<net.townymap.api.AllianceClient.Alliance> list = allianceClient.fetch();
+            long retryAfter = allianceClient.retryAfterMs();
             MinecraftClient client = MinecraftClient.getInstance();
             Runnable apply = () -> {
                 allianceLoading = false;
                 allianceLoadedMs = System.currentTimeMillis();
+                if (retryAfter > 0) allianceNotBeforeMs = allianceLoadedMs + retryAfter;
                 if (list.isEmpty()) {
                     // Back off further each time, so a source that is down for a while is asked about
                     // once every ten minutes rather than steadily.
@@ -1295,7 +1364,7 @@ public class TownyMapMod implements ClientModInitializer {
         if (mapInstance != lastSearchMapInstance) {       // map (re)opened → start with a fresh bar
             lastSearchMapInstance = mapInstance;
             armedMapDismiss = false;
-            TownSearchOverlay.reset();
+            TownSearchOverlay.onMapOpened();
             // And a fresh motion baseline. The tracker below is static, so without this the first frame
             // of every open compares the camera against wherever it was left in a PREVIOUS session and
             // calls the difference a pan -- which throttles the imagery layer to 2 tile requests a frame
@@ -2042,10 +2111,15 @@ public class TownyMapMod implements ClientModInitializer {
         minimapFrameColorReadAtMs = now;
 
         int colorIndex = 15;
+        // Xaero's own config first: the profile actually in use, from memory. default.cfg, below, is
+        // only a fallback for a Xaero whose options cannot be read, and is wrong on any other profile.
+        Object fromXaero = TownyMinimapOverlay.xaeroOptionValue("FRAME_COLOR");
         Path path = FabricLoader.getInstance().getConfigDir()
                 .resolve("xaero/minimap/profiles/default.cfg");
         try {
-            if (Files.exists(path)) {
+            if (fromXaero instanceof Number n) {
+                colorIndex = n.intValue();
+            } else if (Files.exists(path)) {
                 for (String line : Files.readAllLines(path)) {
                     String trimmed = line.trim();
                     if (!trimmed.startsWith("minimap_frame_color")) continue;
@@ -2601,6 +2675,114 @@ public class TownyMapMod implements ClientModInitializer {
                 Formatting.YELLOW);
     }
 
+    // ── New versions ─────────────────────────────────────────────────────────
+
+    /** Where the mod is downloaded. The project page rather than one version's: that one may not be up. */
+    public static final String DOWNLOAD_PAGE = "https://modrinth.com/mod/emcmap-addon";
+    /** For a client left running; every launch asks afresh. */
+    private static final long UPDATE_CHECK_EVERY_MS = 12 * 3_600_000L, UPDATE_RETRY_MS = 3_600_000L;
+    private static final long UPDATE_REMIND_MS = 24 * 3_600_000L;
+    /** Clear of the welcome, the town and nation boards and the vote links, which go on for seven seconds. */
+    private static final long UPDATE_CHAT_DELAY_MS = 10_000L;
+    /** A popup takes the controls away, so it comes on the way in or not at all: never to somebody in flight. */
+    private static final long UPDATE_POPUP_WINDOW_MS = 30_000L;
+    /** As for the API key notice: a client that keeps clearing screens must not turn this into a flicker. */
+    private static final int MAX_UPDATE_POPUPS = 3;
+    private static int updatePopups;
+    private static long joinedAtMs;   // when the last join had settled, with no loading screen left
+
+    /** Looks for a newer version, and says so after a join: with a popup once, then in chat once a day. */
+    private static void tickUpdateNotice() {
+        if (config == null || !config.updateNoticesEnabled) return;
+        net.townymap.api.UpdateCheck.Status update = net.townymap.api.UpdateCheck.status();
+        // As soon as the game runs, so that the answer is there by the time a join has settled.
+        if (update.state() == net.townymap.api.UpdateCheck.State.UNKNOWN) {
+            net.townymap.api.UpdateCheck.run();
+            return;
+        }
+        MinecraftClient client = MinecraftClient.getInstance();
+        if (client == null || client.player == null) { joinedAtMs = 0L; return; }
+        if (client.currentScreen != null || !isActiveOnCurrentServer()) return;
+        long now = System.currentTimeMillis();
+        boolean joined = joinedAtMs == 0L;
+        if (joined) joinedAtMs = now;
+
+        switch (update.state()) {
+            case FAILED -> {
+                if (joined || now - update.atMs() >= UPDATE_RETRY_MS) net.townymap.api.UpdateCheck.run();
+            }
+            case CURRENT -> {
+                if (now - update.atMs() >= UPDATE_CHECK_EVERY_MS) net.townymap.api.UpdateCheck.run();
+            }
+            case NEWER -> {
+                if (!update.version().equals(config.updateToldVersion)) {
+                    if (now - joinedAtMs > UPDATE_POPUP_WINDOW_MS || updatePopups >= MAX_UPDATE_POPUPS) return;
+                    updatePopups++;
+                    client.setScreen(new net.townymap.gui.UpdateNoticeScreen(null, update));
+                } else if (now - joinedAtMs >= UPDATE_CHAT_DELAY_MS
+                        && now - config.updateToldAtMs >= UPDATE_REMIND_MS) {
+                    config.updateToldAtMs = now;
+                    config.save();
+                    announceUpdate(update);
+                }
+            }
+            default -> { }
+        }
+    }
+
+    /** The popup for a version has been read. From here on the chat line does the reminding. */
+    public static void markUpdateNoticeSeen(String version) {
+        if (config == null || version.equals(config.updateToldVersion)) return;
+        config.updateToldVersion = version;
+        config.updateToldAtMs = System.currentTimeMillis();
+        config.save();
+    }
+
+    private static void announceUpdate(net.townymap.api.UpdateCheck.Status update) {
+        MinecraftClient client = MinecraftClient.getInstance();
+        if (client == null || client.player == null) return;
+        client.player.sendMessage(Text.literal("[TownyMap] ")
+                .formatted(Formatting.GOLD)
+                .append(Text.literal("EarthMC Map Addon " + update.version() + " is out, you have "
+                                + net.townymap.api.UpdateCheck.installed() + ". ")
+                        .styled(st -> st.withColor(Formatting.YELLOW)
+                                .withHoverEvent(new net.minecraft.text.HoverEvent.ShowText(Text.literal(
+                                        "Shown once a day at most. \"Update Notices\" in the mod settings turns it off.")))))
+                .append(chatLink("[Download]", DOWNLOAD_PAGE))
+                .append(Text.literal(" "))
+                .append(chatLink("[What's new]", update.page())), false);
+    }
+
+    /** A link in chat. The game asks before it opens one, and hovering shows where it goes. */
+    private static Text chatLink(String text, String url) {
+        return Text.literal(text).styled(st -> st.withColor(Formatting.AQUA)
+                .withUnderline(true)
+                .withClickEvent(new net.minecraft.text.ClickEvent.OpenUrl(java.net.URI.create(url)))
+                .withHoverEvent(new net.minecraft.text.HoverEvent.ShowText(Text.literal(url))));
+    }
+
+    /** The settings button: what is known about new versions, and what a click does about it. */
+    public static String updateLabel() {
+        String installed = net.townymap.api.UpdateCheck.installed();
+        net.townymap.api.UpdateCheck.Status update = net.townymap.api.UpdateCheck.status();
+        return switch (update.state()) {
+            case UNKNOWN -> "Version " + installed + " - click to check for updates";
+            case CHECKING -> "Checking for updates...";
+            case CURRENT -> "Version " + installed + " - up to date";
+            case NEWER -> update.version() + " is out, you have " + installed + " - click to get it";
+            case FAILED -> "Could not check for updates - click to try again";
+        };
+    }
+
+    public static void onUpdateButton(net.minecraft.client.gui.screen.Screen parent) {
+        net.townymap.api.UpdateCheck.Status update = net.townymap.api.UpdateCheck.status();
+        if (update.state() == net.townymap.api.UpdateCheck.State.NEWER) {
+            MinecraftClient.getInstance().setScreen(new net.townymap.gui.UpdateNoticeScreen(parent, update));
+        } else {
+            net.townymap.api.UpdateCheck.run();
+        }
+    }
+
     private static volatile boolean worldMapWasOpen = false;
 
     /**
@@ -2882,6 +3064,7 @@ public class TownyMapMod implements ClientModInitializer {
         tickWorldMapInjectHealth();
         tickActivity();
         tickServerGateNotice();
+        tickUpdateNotice();
         tickWorldMapOpenState();
         tickXaeroDimensionSync();
         String key = activeWorldKey();
@@ -2935,6 +3118,8 @@ public class TownyMapMod implements ClientModInitializer {
         // getTowns() hands the archive snapshot out whatever world is shown, so a snapshot loaded for one
         // world would paint its borders over the other's terrain. Switching worlds closes it rather than
         // silently mixing the two; the new world can be archived on its own from its own captures.
+        // A day still on its way was asked for on the world just left, so it is not waited for either.
+        if (archiveLoading) cancelArchiveLoad();
         if (isArchiveMode() && !key.equals(archiveWorldKey)) {
             exitArchive();
             sendFeedback("Archive closed - it covered " + worldDisplayName(archiveWorldKey) + ".",
@@ -3173,6 +3358,20 @@ public class TownyMapMod implements ClientModInitializer {
     private static int archiveNavY1, archiveNavY2;
     private static boolean archiveNavVisible;
 
+    /** What the banner says: the day being loaded, why the last one failed, the day on screen, or null. */
+    private static String archiveBannerText() {
+        if (archiveLoading) {
+            int percent = archiveClient.percent(archiveTargetDate);
+            return "Loading " + formatArchiveDate(archiveTargetDate) + "\u2026"
+                    + (percent > 0 ? " " + percent + "%" : "") + " \u00b7 click to cancel";
+        }
+        // Over the day on screen, too: stepping from one to another is when most failures happen.
+        if (!lastArchiveError.isBlank() && System.currentTimeMillis() - lastArchiveErrorMs < 8_000L) {
+            return "Archive: " + lastArchiveError;
+        }
+        return isArchiveMode() ? archiveStatus : null;
+    }
+
     /** Top-centre banner: loading progress, the active-archive status (click to exit), or a recent error \u2014
      *  the only feedback there is, since entry is via the search bar. */
     public static void renderArchiveBanner(DrawContext ctx, int screenW) {
@@ -3181,21 +3380,10 @@ public class TownyMapMod implements ClientModInitializer {
         MinecraftClient client = MinecraftClient.getInstance();
         if (client == null) return;
 
-        boolean errorFresh = lastArchiveError != null && !lastArchiveError.isBlank()
-                && System.currentTimeMillis() - lastArchiveErrorMs < 8_000L;
-        String text;
-        int accent, fg;
-        boolean active = false;   // the "click to exit" banner (not loading / error) \u2192 shows the date arrows
-        if (archiveLoading) {
-            text = "Loading archive\u2026"; accent = 0xFFC79A3A; fg = 0xFFF3E0B0;
-        } else if (isArchiveMode()) {
-            text = archiveStatus; accent = 0xFFB8474A; fg = 0xFFF3C0C0; active = true;
-        } else if (errorFresh) {
-            text = "Archive: " + lastArchiveError; accent = 0xFFB8474A; fg = 0xFFF3C0C0;
-        } else {
-            return;
-        }
+        String text = archiveBannerText();
         if (text == null || text.isBlank()) return;
+        int accent = archiveLoading ? 0xFFC79A3A : 0xFFB8474A;
+        int fg = archiveLoading ? 0xFFF3E0B0 : 0xFFF3C0C0;
 
         int w = client.textRenderer.getWidth(text);
         int x = (screenW - w) / 2;
@@ -3207,15 +3395,15 @@ public class TownyMapMod implements ClientModInitializer {
         ctx.fill(archiveBannerX1, archiveBannerY1, archiveBannerX2, archiveBannerY2, 0xE0141414);
         ctx.fill(archiveBannerX1, archiveBannerY1, archiveBannerX2, archiveBannerY1 + 1, accent);
         ctx.drawText(client.textRenderer, text, x, y, fg, false);
-        if (active) renderArchiveNav(ctx, client, screenW);
+        if (archiveLoading || isArchiveMode()) renderArchiveNav(ctx, client, screenW);
         if (scaled) net.townymap.gui.UiScale.pop(ctx);
     }
 
     /** The \u00b11 / \u00b110 day buttons under the banner. Left arrows disable at MIN_DATE, right arrows at today. */
     private static void renderArchiveNav(DrawContext ctx, MinecraftClient client, int screenW) {
         net.minecraft.client.font.TextRenderer tr = client.textRenderer;
-        int req = archiveRequestedDate > 0 ? archiveRequestedDate : archiveActualDate;
-        boolean atMin = req <= net.townymap.api.ArchiveClient.minDateFor(archiveWorldKey);
+        int req = archiveStepBase();
+        boolean atMin = req <= net.townymap.api.ArchiveClient.minDateFor(activeWorldKey());
         boolean atMax = req >= todayInt();
 
         int padX = 6, gap = 4, h = 13, y = archiveBannerY2 + 3;
@@ -3242,7 +3430,7 @@ public class TownyMapMod implements ClientModInitializer {
 
     /** Left-click a date-step arrow. Returns true if it consumed the click. */
     public static boolean onArchiveNavClick(double mx, double my) {
-        if (!archiveNavVisible || !isArchiveMode()) return false;
+        if (!archiveNavVisible || !archiveLoading && !isArchiveMode()) return false;
         if (net.townymap.gui.UiScale.active()) {
             MinecraftClient c = MinecraftClient.getInstance();
             if (c != null) mx = net.townymap.gui.UiScale.unscale(mx, c.getWindow().getScaledWidth() / 2.0);
@@ -3264,29 +3452,44 @@ public class TownyMapMod implements ClientModInitializer {
         return d.getYear() * 10000 + d.getMonthValue() * 100 + d.getDayOfMonth();
     }
 
-    /** Re-enters archive at the current requested date shifted by {@code deltaDays}, clamped to MIN_DATE..today. */
+    /** The day the arrows step from: the one being loaded if there is one, or a second click would be lost. */
+    private static int archiveStepBase() {
+        if (archiveLoading) return archiveTargetDate;
+        return archiveRequestedDate > 0 ? archiveRequestedDate : archiveActualDate;
+    }
+
+    /** A yyyymmdd date {@code days} later, kept within what a world has an archive for. */
+    private static int shiftedArchiveDate(int yyyymmdd, int days, String world) {
+        java.time.LocalDate d = java.time.LocalDate.of(yyyymmdd / 10000, (yyyymmdd / 100) % 100, yyyymmdd % 100)
+                .plusDays(days);
+        return Math.max(net.townymap.api.ArchiveClient.minDateFor(world),
+                Math.min(todayInt(), d.getYear() * 10000 + d.getMonthValue() * 100 + d.getDayOfMonth()));
+    }
+
+    /** Steps the archive by {@code deltaDays}, also while it is still loading, clamped to MIN_DATE..today. */
     public static void shiftArchive(int deltaDays) {
-        if (!isArchiveMode() || archiveLoading) return;
-        int base = archiveRequestedDate > 0 ? archiveRequestedDate : archiveActualDate;
+        if (!isArchiveMode() && !archiveLoading) return;
+        int base = archiveStepBase();
         if (base <= 0) return;
-        java.time.LocalDate d = java.time.LocalDate.of(base / 10000, (base / 100) % 100, base % 100).plusDays(deltaDays);
-        int target = d.getYear() * 10000 + d.getMonthValue() * 100 + d.getDayOfMonth();
-        target = Math.max(net.townymap.api.ArchiveClient.minDateFor(archiveWorldKey),
-                Math.min(todayInt(), target));
+        int target = shiftedArchiveDate(base, deltaDays, activeWorldKey());
         if (target == base) return;   // already at the clamp bound in that direction
-        enterArchive(target);
+        archiveStepRun = deltaDays == archiveLastStep ? archiveStepRun + 1 : 1;
+        archiveLastStep = deltaDays;
+        loadArchive(target);
     }
 
     /**
-     * Left-click on the archive banner exits archive mode. Returns true if it consumed the click.
+     * Left-click on the archive banner: calls off the day being loaded, or exits archive mode. Returns true
+     * if it consumed the click.
      * Self-contained (recomputes the banner box from the current state) so it still works even if the banner
      * render was skipped for a frame — the earlier bug where exiting archive appeared to do nothing.
      */
     public static boolean onArchiveBannerClick(double mx, double my) {
-        if (!isArchiveMode()) return false;                 // only the active "click to exit" banner is clickable
+        if (!archiveLoading && !isArchiveMode()) return false;   // a plain error is not clickable
         MinecraftClient client = MinecraftClient.getInstance();
-        if (client == null || archiveStatus == null || archiveStatus.isBlank()) return false;
-        int w = client.textRenderer.getWidth(archiveStatus);
+        String text = archiveBannerText();
+        if (client == null || text == null || text.isBlank()) return false;
+        int w = client.textRenderer.getWidth(text);
         int screenW = client.getWindow().getScaledWidth();
         int x = (screenW - w) / 2;
         if (net.townymap.gui.UiScale.active()) {
@@ -3296,7 +3499,8 @@ public class TownyMapMod implements ClientModInitializer {
         if (mx < x - 8 || mx > x + w + 8 || my < archiveBannerY() - 4 || my > archiveBannerY() + 11) {
             return false;
         }
-        exitArchive();
+        if (archiveLoading) cancelArchiveLoad();   // back to what was on screen, archived or live
+        else exitArchive();
         return true;
     }
 
@@ -3345,10 +3549,10 @@ public class TownyMapMod implements ClientModInitializer {
             String key = townKey(town.name());
             // No fetch from here. This card shows a town's mayor, nation and claim size, and the map
             // carries all three already -- the first two off the marker's popup and tooltip, the third
-            // off the borders being drawn. A cached detail is still preferred when one exists, since
-            // the API's own chunk count is authoritative, but hovering a town is no longer a reason to
-            // spend a request on it.
-            TownPopupData details = townDetailsCache.get(key);
+            // off the borders being drawn. A recent API card is still preferred, since its chunk count is
+            // authoritative; an old one is not, because the live map is newer than it. Before the cache
+            // had any notion of age, a card from weeks ago outranked the borders on screen.
+            TownPopupData details = isTownDetailFresh(key) ? townDetailsCache.get(key) : null;
             // In archive mode the live markers' mayor/nation are today's, not that date's — pass null so the
             // hover uses only the archived popup detail (which carries the historical mayor/nation).
             boolean arch = isArchiveMode();
@@ -3705,7 +3909,16 @@ public class TownyMapMod implements ClientModInitializer {
     // ── Archive mode (Wayback Machine historical claims) ─────────────────────
     private static final net.townymap.api.ArchiveClient archiveClient = new net.townymap.api.ArchiveClient();
     private static volatile boolean archiveLoading = false;
-    private static volatile String archiveStatus = "";     // banner text while active/loading, else blank
+    private static volatile String archiveStatus = "";     // banner text for the day on screen, else blank
+    private static volatile int archiveTargetDate = 0;     // the day on its way; only means something while loading
+    /** Moves on with every request and every cancel, so an answer can tell that it is no longer awaited. */
+    private static volatile int archiveRequest = 0;
+    private static long archiveAskedMs;                    // when the last request was made
+    private static String archivePrepared = "";            // the typed date last fetched ahead, see prepareArchive
+    private static int archiveLastStep, archiveStepRun;    // the arrow last used, in days, and how often in a row
+    // Arrow clicks closer together than the first are one long step, and only where it ends is worth a
+    // download, so the next one waits this long to see whether another click follows.
+    private static final long ARCHIVE_HURRY_MS = 600L, ARCHIVE_SETTLE_MS = 400L;
     private static volatile int archiveActualDate = 0;
     /** Which world the loaded snapshot describes, so a world switch knows whether it still applies. */
     private static volatile String archiveWorldKey = WORLD_OVERWORLD;
@@ -3796,56 +4009,140 @@ public class TownyMapMod implements ClientModInitializer {
     public static boolean isArchiveMode() { return apiClient != null && apiClient.isArchiveActive(); }
     public static boolean isArchiveLoading() { return archiveLoading; }
     public static String archiveStatus() { return archiveStatus; }
+    /** The date the archive on screen was asked for, as yyyymmdd, or 0 on the live map. */
+    public static int archiveDate() { return isArchiveMode() ? archiveRequestedDate : 0; }
 
     /**
-     * Loads the archived town claims nearest {@code yyyymmdd} (Terra Nostra) and switches the map to show
-     * them. Players and live refresh pause while archive mode is active. Fetched off-thread; the banner
-     * shows progress. {@code exitArchive} restores the live map.
+     * Opens the archive for a date the player asked for, and remembers it. The ± arrows go straight to
+     * {@link #enterArchive}: stepping through a week day by day is one search, not seven.
+     */
+    public static void openArchive(int yyyymmdd) {
+        rememberSearch("archive", formatArchiveDate(yyyymmdd), yyyymmdd);
+        enterArchive(yyyymmdd);
+    }
+
+    /**
+     * Loads the archived town claims for {@code yyyymmdd} and switches the map to show them. Players and
+     * live refresh pause while archive mode is active. Fetched off-thread, with whatever was on screen left
+     * there until it lands; the banner shows progress. Asking for another day meanwhile replaces this one.
+     * {@code exitArchive} restores the live map.
      */
     public static void enterArchive(int yyyymmdd) {
-        if (apiClient == null || archiveLoading) return;
+        archiveLastStep = archiveStepRun = 0;
+        loadArchive(yyyymmdd);
+    }
+
+    private static void loadArchive(int yyyymmdd) {
+        if (apiClient == null) return;
         // No longer forced to Terra Nostra. The Moon has its own Wayback captures, so an archive loads
         // for whichever world is on screen and the two are read from separate histories.
         final String archiveWorld = activeWorldKey();
+        int floor = net.townymap.api.ArchiveClient.minDateFor(archiveWorld);
+        if (yyyymmdd < floor) {
+            // Only the search history can ask for this: a date remembered on Terra Nostra, opened on the
+            // Moon. Wayback would answer with the nearest capture it has, months from the date on the row.
+            lastArchiveError = worldDisplayName(archiveWorld) + " only goes back to "
+                    + formatArchiveDate(floor) + ".";
+            lastArchiveErrorMs = System.currentTimeMillis();
+            return;
+        }
+        final int request = ++archiveRequest;
+        long now = System.currentTimeMillis();
+        boolean hurried = archiveStepRun > 0 && now - archiveAskedMs < ARCHIVE_HURRY_MS;
+        archiveAskedMs = now;
+        archiveTargetDate = yyyymmdd;
         archiveLoading = true;
-        archiveStatus = "Loading archive…";
         lastArchiveError = "";
-        java.util.concurrent.CompletableFuture.runAsync(() -> {
-            var snap = archiveClient.fetchSnapshot(yyyymmdd, archiveWorld);
-            MinecraftClient client = MinecraftClient.getInstance();
-            Runnable apply = () -> {
-                archiveLoading = false;
-                if (snap == null || snap.towns().isEmpty()) {
-                    if (!isArchiveMode()) archiveStatus = "";
-                    lastArchiveError = "No snapshot found near that date.";
-                    lastArchiveErrorMs = System.currentTimeMillis();
-                    return;
-                }
-                archiveWorldKey = archiveWorld;
-                apiClient.setArchiveTowns(snap.towns());
-                // Seed the detail cache with the snapshot's own popup info, so clicking an archived town
-                // shows that date's mayor/residents/founded — not today's (live fetches are gated off above).
-                townDetailsCache.clear();
-                snap.details().forEach(townDetailsCache::put);
-                archiveNations = new java.util.HashMap<>(snap.nations());
-                archiveNationList = List.copyOf(snap.nations().values());
-                archiveTownDetails = new java.util.HashMap<>(snap.fullDetails());
-                archivePlayerTowns = buildArchivePlayerTowns(snap.fullDetails());
-                if (renderer != null) renderer.invalidateTownCaches();
-                archiveActualDate = snap.actualDate();
-                archiveRequestedDate = yyyymmdd;   // the ± arrows step from what we asked for, not what Wayback resolved
-                archiveStatus = "ARCHIVE · " + formatArchiveDate(snap.actualDate())
-                        + " · " + snap.towns().size() + " towns · click to exit";
-                lastArchiveError = "";
-            };
-            if (client != null) client.execute(apply); else apply.run();
-        });
+        List<Integer> ahead = archiveDaysAhead(yyyymmdd, archiveWorld);
+        Runnable load = () -> {
+            if (request != archiveRequest) return;
+            archiveClient.load(yyyymmdd, archiveWorld).whenComplete((snap, error) ->
+                    archiveArrived(request, yyyymmdd, archiveWorld, snap, error));
+            archiveClient.ahead(ahead, archiveWorld);
+        };
+        if (hurried && !archiveClient.has(yyyymmdd, archiveWorld)) {
+            java.util.concurrent.CompletableFuture.delayedExecutor(ARCHIVE_SETTLE_MS,
+                    java.util.concurrent.TimeUnit.MILLISECONDS).execute(load);
+        } else {
+            load.run();
+        }
+    }
+
+    /** Off the render thread: a day has landed, or will not. */
+    private static void archiveArrived(int request, int yyyymmdd, String archiveWorld,
+                                       net.townymap.api.ArchiveClient.Snapshot snap, Throwable error) {
+        if (request != archiveRequest) return;
+        Map<String, String> playerTowns = snap == null ? Map.of() : buildArchivePlayerTowns(snap.fullDetails());
+        Runnable apply = () -> {
+            // Another day was asked for, this one was called off, or the map has moved to another world.
+            if (request != archiveRequest) return;
+            archiveLoading = false;
+            if (snap == null) {   // whatever was on screen stays there
+                lastArchiveError = net.townymap.api.ArchiveClient.reason(error);
+                lastArchiveErrorMs = System.currentTimeMillis();
+                return;
+            }
+            archiveWorldKey = archiveWorld;
+            apiClient.setArchiveTowns(snap.towns());
+            // Seed the detail cache with the snapshot's own popup info, so clicking an archived town
+            // shows that date's mayor/residents/founded — not today's (live fetches are gated off above).
+            townDetailsGeneration++;   // anything fetched live for the old view is no longer wanted
+            townDetailsCache.clear();
+            townDetailsAt.clear();
+            snap.details().forEach(townDetailsCache::put);
+            townDetailsVersion.incrementAndGet();
+            archiveNations = new java.util.HashMap<>(snap.nations());
+            archiveNationList = List.copyOf(snap.nations().values());
+            archiveTownDetails = new java.util.HashMap<>(snap.fullDetails());
+            archivePlayerTowns = playerTowns;
+            if (renderer != null) renderer.invalidateTownCaches();
+            archiveActualDate = snap.actualDate();
+            archiveRequestedDate = yyyymmdd;   // the ± arrows step from what we asked for, not what Wayback resolved
+            archiveStatus = "ARCHIVE · " + formatArchiveDate(snap.actualDate())
+                    + " · " + snap.towns().size() + " towns · click to exit";
+        };
+        MinecraftClient client = MinecraftClient.getInstance();
+        if (client != null) client.execute(apply); else apply.run();
+    }
+
+    /**
+     * The days to fetch before anyone asks for them: where the arrows lead or, for somebody working their
+     * way through, the next few that way. Four at most, since each costs Wayback a download.
+     */
+    private static List<Integer> archiveDaysAhead(int yyyymmdd, String archiveWorld) {
+        java.util.LinkedHashSet<Integer> days = new java.util.LinkedHashSet<>();
+        for (int i = 1; i <= Math.min(4, 2 * archiveStepRun); i++) {
+            days.add(shiftedArchiveDate(yyyymmdd, i * archiveLastStep, archiveWorld));
+        }
+        for (int delta : ARCHIVE_NAV_DELTAS) days.add(shiftedArchiveDate(yyyymmdd, delta, archiveWorld));
+        days.remove(yyyymmdd);
+        days.removeIf(day -> archiveClient.has(day, archiveWorld));
+        return days.stream().limit(4).toList();
+    }
+
+    /** A whole date stands in the search bar. Opening it is the likely next thing, so it starts loading. */
+    public static void prepareArchive(int yyyymmdd) {
+        String world = activeWorldKey(), what = world + yyyymmdd;
+        if (what.equals(archivePrepared)) return;   // asked every frame; once is enough
+        archivePrepared = what;
+        archiveClient.ahead(List.of(yyyymmdd), world);
+    }
+
+    /** Stops waiting for the day being loaded. The map keeps what it shows, archived or live. */
+    private static void cancelArchiveLoad() {
+        archiveRequest++;
+        archiveLoading = false;
+        archiveClient.release();
     }
 
     public static void exitArchive() {
         if (apiClient == null) return;
+        cancelArchiveLoad();   // or a day still on its way would bring the archive straight back
         apiClient.clearArchive();
+        townDetailsGeneration++;
         townDetailsCache.clear();   // drop the archived popups so live data re-fetches
+        townDetailsAt.clear();
+        townDetailsVersion.incrementAndGet();
         archiveNations = null;      // fall back to live nation data for stars/search/hover
         archiveNationList = List.of();
         archiveTownDetails = Map.of();
@@ -3854,13 +4151,12 @@ public class TownyMapMod implements ClientModInitializer {
         archiveStatus = "";
         archiveActualDate = 0;
         archiveRequestedDate = 0;
-        archiveLoading = false;
     }
 
     private static volatile String lastArchiveError = "";
     public static String lastArchiveError() { return lastArchiveError; }
 
-    private static String formatArchiveDate(int yyyymmdd) {
+    public static String formatArchiveDate(int yyyymmdd) {
         if (yyyymmdd <= 0) return "?";
         int y = yyyymmdd / 10000, m = (yyyymmdd / 100) % 100, d = yyyymmdd % 100;
         String[] mon = {"", "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"};
@@ -4344,9 +4640,11 @@ public class TownyMapMod implements ClientModInitializer {
         playerDetailsFailedAt.clear();
         playerDetailsDeferredAt.clear();
         nationDetailsDeferredAt.clear();
-        // These two cache the FAILURE as a result and never expire on their own.
+        // A refusal recorded while there was no key: retry these at once rather than in two minutes.
         nationBonusProjCache.clear();
+        nationBonusProjUntil.clear();
         townOverclaimCache.clear();
+        townOverclaimUntil.clear();
         lastPlayerIndexAttemptMs = 0L;
         lastNationIndexAttemptMs = 0L;
         lastNationCapitalDetailsRequestMs = 0L;
@@ -4438,13 +4736,42 @@ public class TownyMapMod implements ClientModInitializer {
         // returned it.
         if (data.mapOnly()) return;
         String canonicalKey = townKey(data.townName());
+        long now = System.currentTimeMillis();
         if (requestedKey != null && !requestedKey.isBlank()) {
             townDetailsCache.put(requestedKey, withMapTotals(requestedKey, data));
+            townDetailsAt.put(requestedKey, now);
             townDetailsDeferredAt.remove(requestedKey);
         }
         townDetailsCache.put(canonicalKey, withMapTotals(canonicalKey, data));
+        townDetailsAt.put(canonicalKey, now);
         townDetailsDeferredAt.remove(canonicalKey);
+        townDetailsVersion.incrementAndGet();
     }
+
+    /**
+     * Whether the card held for a town is recent enough to use as it is. Inside an archive every card
+     * is the snapshot's own, so present means usable.
+     */
+    private static boolean isTownDetailFresh(String key) {
+        if (key == null || !townDetailsCache.containsKey(key)) return false;
+        if (isArchiveMode()) return true;
+        Long at = townDetailsAt.get(key);
+        return at != null && System.currentTimeMillis() - at < TOWN_DETAIL_TTL_MS;
+    }
+
+    /** Whether a town needs its card asked for: missing or stale, and not already on its way or resting. */
+    private static boolean townDetailNeeded(String key, long now) {
+        if (isTownDetailFresh(key) || townDetailsLoading.contains(key)) return false;
+        Long missed = townDetailsDeferredAt.get(key);
+        if (missed != null) {
+            if (now - missed < TOWN_DETAIL_MISS_RETRY_MS) return false;
+            townDetailsDeferredAt.remove(key);
+        }
+        return true;
+    }
+
+    /** Changes whenever a card is added, replaced or dropped -- read by the map modes' highlight scan. */
+    public static int townDetailsVersion() { return townDetailsVersion.get(); }
 
     /**
      * Folds the figures the map carries for free into town data the API returned.
@@ -4544,9 +4871,13 @@ public class TownyMapMod implements ClientModInitializer {
     private static void requestNationResidentStats(String nationName) {
         if (earthMcApi == null || nationName == null || nationName.isBlank()) return;
         String key = townKey(nationName);
-        if (nationBonusProjCache.containsKey(key) || !nationBonusProjLoading.add(key)) return;
+        Long until = nationBonusProjUntil.get(key);
+        if (nationBonusProjCache.containsKey(key) && until != null && System.currentTimeMillis() < until) return;
+        if (!nationBonusProjLoading.add(key)) return;
         earthMcApi.fetchNationResidentStats(nationName).whenComplete((stats, error) -> {
             NationResidentStats s = stats != null ? stats : NationResidentStats.NONE;
+            nationBonusProjUntil.put(key, System.currentTimeMillis()
+                    + (stats != null ? PROJECTION_TTL_MS : PROJECTION_RETRY_MS));
             nationBonusProjCache.put(key, s.projection());
             if (s.activeCount() >= 0) {
                 nationActiveCache.put(key, s.activeCount());
@@ -4568,20 +4899,29 @@ public class TownyMapMod implements ClientModInitializer {
         if (townName == null || townName.isBlank() || earthMcApi == null) return null;
         String key = townKey(townName);
         net.townymap.model.TownOverclaimProjection cached = townOverclaimCache.get(key);
-        if (cached != null) return cached;
-        if (!townOverclaimLoading.add(key)) return null;
+        Long until = townOverclaimUntil.get(key);
+        if (cached != null && until != null && System.currentTimeMillis() < until) return cached;
+        if (!townOverclaimLoading.add(key)) return cached;   // a refresh is out: keep showing what we had
         earthMcApi.fetchTownOverclaim(townName).whenComplete((proj, error) -> {
+            townOverclaimUntil.put(key, System.currentTimeMillis()
+                    + (proj != null ? PROJECTION_TTL_MS : PROJECTION_RETRY_MS));
             townOverclaimCache.put(key,
                     proj != null ? proj : net.townymap.model.TownOverclaimProjection.NONE);
             townOverclaimLoading.remove(key);
         });
-        return null;
+        return cached;
     }
 
     public static NationBonusProjection nationBonusProjection(String nationName) {
         if (nationName == null) return null;
-        NationBonusProjection cached = nationBonusProjCache.get(townKey(nationName));
-        if (cached == null) requestNationResidentStats(nationName);
+        String key = townKey(nationName);
+        NationBonusProjection cached = nationBonusProjCache.get(key);
+        Long until = nationBonusProjUntil.get(key);
+        // Stale or missing: ask again (deduped by the in-flight set), and keep showing the old answer
+        // until the new one lands rather than blanking the row.
+        if (cached == null || until == null || System.currentTimeMillis() >= until) {
+            requestNationResidentStats(nationName);
+        }
         return cached;
     }
 
@@ -4610,8 +4950,7 @@ public class TownyMapMod implements ClientModInitializer {
         long now = System.currentTimeMillis();
         if (outlawTrustedLoading || now - outlawTrustedAtMs < 600_000L) return outlawTrusted;
         if (apiClient == null || earthMcApi == null) return outlawTrusted;
-        List<String> names = new ArrayList<>();
-        for (net.townymap.model.TownData t : apiClient.getTowns()) names.add(t.name());
+        List<String> names = apiClient.liveTownNames();
         if (names.isEmpty()) return outlawTrusted;
         outlawTrustedLoading = true;
         outlawTrustedAtMs = now;
@@ -5192,8 +5531,10 @@ public class TownyMapMod implements ClientModInitializer {
         long now = System.currentTimeMillis();
         if (!townRanksLoading && now - townRanksAtMs >= 1_800_000L
                 && apiClient != null && earthMcApi != null) {
-            List<String> names = new ArrayList<>();
-            for (net.townymap.model.TownData t : apiClient.getTowns()) names.add(t.name());
+            // Every town the live map holds, in every world, each once. getTowns() was the world on
+            // screen -- or an archive's towns -- so with the map pinned to the Moon this swept 421
+            // outposts, and the Falling tab built on it listed Moon towns alone for half an hour.
+            List<String> names = apiClient.liveTownNames();
             if (!names.isEmpty()) {
                 townRanksLoading = true;
                 townRanksAtMs = now;
@@ -5282,16 +5623,14 @@ public class TownyMapMod implements ClientModInitializer {
                 if (names.size() >= MAX_TOWN_DETAIL_BATCH) break;
                 if (!t.intersectsWorld(worldLeft, worldRight, worldTop, worldBottom)) continue;
                 String key = t.key();
-                if (townDetailsCache.containsKey(key) || townDetailsLoading.contains(key)
-                        || requestDeferred(townDetailsDeferredAt, key, now)) continue;
+                if (!townDetailNeeded(key, now)) continue;
                 names.add(t.name());
                 keys.add(key);
             }
         } else {
             renderer.forEachVisibleTownDetail(worldLeft, worldRight, worldTop, worldBottom, MAX_TOWN_DETAIL_BATCH,
                     (name, key) -> {
-                        if (townDetailsCache.containsKey(key) || townDetailsLoading.contains(key)
-                                || requestDeferred(townDetailsDeferredAt, key, now)) return false;
+                        if (!townDetailNeeded(key, now)) return false;
                         names.add(name);
                         keys.add(key);
                         return true;
@@ -5310,8 +5649,12 @@ public class TownyMapMod implements ClientModInitializer {
         if (earthMcApi == null || names.isEmpty()) return;
         // Mark all in-flight up front so the next render cycle skips them.
         townDetailsLoading.addAll(keys);
+        final int generation = townDetailsGeneration;
         earthMcApi.fetchTowns(names).whenComplete((result, error) -> {
             try {
+                // An archive opened or closed while this was out: the cache now holds a different
+                // view, and today's cards must not land in a snapshot -- or be saved to disk from one.
+                if (generation != townDetailsGeneration || isArchiveMode()) return;
                 long doneAt = System.currentTimeMillis();
                 boolean cachedAny = false;
                 for (String key : keys) {
@@ -5529,8 +5872,7 @@ public class TownyMapMod implements ClientModInitializer {
         List<String> keys = new ArrayList<>();
         for (String name : TownSearchOverlay.visibleTownMatches(apiClient.getTowns())) {
             String key = townKey(name);
-            if (townDetailsCache.containsKey(key) || townDetailsLoading.contains(key)
-                    || requestDeferred(townDetailsDeferredAt, key, now)) continue;
+            if (!townDetailNeeded(key, now)) continue;
             names.add(name);
             keys.add(key);
         }
@@ -5685,31 +6027,39 @@ public class TownyMapMod implements ClientModInitializer {
 
     public static int searchHistoryVersion() { return searchHistoryVersion; }
 
-    /** What you last opened from a search box, newest first, for the search bar's scrollable stack. */
+    /** What you last searched for, newest first, for the search bar's scrollable stack. */
     public static List<TownyMapConfig.RecentSearch> recentSearches() {
         return config == null || !config.recordSearchHistory
                 ? List.of() : List.copyOf(config.recentSearches);
     }
 
     /**
-     * Records something opened from a search box, newest first and deduped.
+     * Records something searched for, newest first and deduped.
      *
      * <p>Only ever called from a search activation -- never from {@code openDetail} itself. Clicking a
      * nation, then its capital, then the mayor, then their town is browsing, and recording the whole
      * chain would bury the thing you actually looked up under four pages you merely passed through.
      *
+     * <p>Inside an archive the snapshot's date goes with it. Plenty of the towns in one are gone from the
+     * live map, so a row without the date would lead nowhere once you came back to the present.
+     */
+    public static void rememberSearch(String type, String name) {
+        rememberSearch(type, name, archiveDate());
+    }
+
+    /**
+     * As above, for a given snapshot date, or 0 for the live map.
+     *
      * <p>Writes the config, which rewrites the whole file, so this must stay on user actions and off
      * any render path.
      */
-    public static void rememberSearch(String type, String name) {
+    public static void rememberSearch(String type, String name, int archiveDate) {
         if (config == null || !config.recordSearchHistory) return;
         if (name == null || name.isBlank() || type == null || type.isBlank()) return;
-        // An archive snapshot is full of towns that no longer exist; seeding the live jump list from one
-        // would leave rows that go nowhere the moment you come back to the present.
-        if (isArchiveMode()) return;
-        config.recentSearches.removeIf(r -> r != null && r.kind().equalsIgnoreCase(type)
-                && r.name().equalsIgnoreCase(name));
-        config.recentSearches.add(0, new TownyMapConfig.RecentSearch(type, name, System.currentTimeMillis()));
+        config.recentSearches.removeIf(r -> r != null && r.archiveDate() == archiveDate
+                && r.kind().equalsIgnoreCase(type) && r.name().equalsIgnoreCase(name));
+        config.recentSearches.add(0, new TownyMapConfig.RecentSearch(type, name,
+                System.currentTimeMillis(), archiveDate));
         while (config.recentSearches.size() > TownyMapConfig.MAX_RECENT_SEARCHES) {
             config.recentSearches.remove(config.recentSearches.size() - 1);
         }
@@ -5792,11 +6142,13 @@ public class TownyMapMod implements ClientModInitializer {
     }
 
     private static void saveTownDetailsCacheNow() {
+        // Inside an archive the cache holds that date's cards. Written out, they would come back next
+        // launch as though they were today's. The live cards are fetched again after the archive closes.
+        if (isArchiveMode()) return;
         Path path = townDetailsCachePath();
         try {
             pruneTownDetailsCache();
-            Files.createDirectories(path.getParent());
-            Files.writeString(path, GSON.toJson(townDetailsCache));
+            net.townymap.util.AtomicFiles.writeString(path, GSON.toJson(townDetailsCache));
         } catch (Exception e) {
             // Warn, not debug: this one loses data rather than just a frame of rendering, so a
             // silent failure means the cache quietly stops persisting. One-shot to avoid spam.
@@ -5826,7 +6178,9 @@ public class TownyMapMod implements ClientModInitializer {
         for (TownData t : live) keep.add(townKey(t.name()));
         int before = townDetailsCache.size();
         townDetailsCache.keySet().retainAll(keep);
+        townDetailsAt.keySet().retainAll(keep);
         int dropped = before - townDetailsCache.size();
+        if (dropped > 0) townDetailsVersion.incrementAndGet();
         if (dropped > 0) {
             LOGGER.info("[TownyMap] Town detail cache: dropped {} entries for towns no longer on the map",
                     dropped);

@@ -41,6 +41,28 @@ public final class ApiKeyCapture {
     private static final Pattern KEY = Pattern.compile("[A-Za-z0-9_-]{48,}");
 
     /**
+     * Whether a key-shaped run is plausibly a key rather than a line of punctuation or a keyboard mash.
+     *
+     * <p>The alphabet alone let a row of dashes through: QuickShop draws its "Shop Information" box with a
+     * 51-dash border, which appeared sixteen times in one evening's log, and EarthMC delivers players'
+     * chat as system messages too. Any of them arriving inside the window was saved as the key, closed
+     * the window, and turned the real key away. A random key mixes letters and digits and repeats little;
+     * the chance of a genuine 171-character key having no digit at all is about one in four trillion.
+     */
+    static boolean plausibleKey(String run) {
+        if (run == null || run.length() < 48) return false;
+        boolean letter = false, digit = false;
+        java.util.BitSet seen = new java.util.BitSet(128);
+        for (int i = 0; i < run.length(); i++) {
+            char c = run.charAt(i);
+            if (Character.isLetter(c)) letter = true;
+            else if (Character.isDigit(c)) digit = true;
+            if (c < 128) seen.set(c);
+        }
+        return letter && digit && seen.cardinality() >= 16;
+    }
+
+    /**
      * How long to wait after the command goes out before concluding EarthMC had nothing to hand
      * back.
      *
@@ -124,18 +146,21 @@ public final class ApiKeyCapture {
         if (message == null) return null;
         // One slot rather than a field: the visitor is called inline and the result is read on the
         // same thread before this returns, so there is nothing to share.
-        final String[] best = { null };
+        // [0] what a copy-to-clipboard handed over, [1] what the text or an insertion said. The click
+        // event is how EarthMC actually delivers the key ("Click to copy your API key."), so it wins
+        // over anything that merely appears in the text of the same message.
+        final String[] best = { null, null };
         message.visit((style, text) -> {
-            best[0] = longer(best[0], findKey(text));
+            best[1] = longer(best[1], findKey(text));
             if (style != null) {
                 if (style.getClickEvent() instanceof ClickEvent.CopyToClipboard copy) {
                     best[0] = longer(best[0], findKey(copy.value()));
                 }
-                best[0] = longer(best[0], findKey(style.getInsertion()));
+                best[1] = longer(best[1], findKey(style.getInsertion()));
             }
             return Optional.empty();   // never short-circuit; the longest match may be the last run
         }, Style.EMPTY);
-        return best[0];
+        return best[0] != null ? best[0] : best[1];
     }
 
     /** The longest key-shaped run in one string, or null. */
@@ -144,7 +169,9 @@ public final class ApiKeyCapture {
         String clean = LEGACY_COLOR.matcher(raw).replaceAll("");
         Matcher m = KEY.matcher(clean);
         String best = null;
-        while (m.find()) best = longer(best, m.group());
+        while (m.find()) {
+            if (plausibleKey(m.group())) best = longer(best, m.group());
+        }
         return best;
     }
 

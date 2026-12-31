@@ -87,9 +87,10 @@ public class DetailScreen extends Screen {
     /**
      * A RefLineList built when it is drawn rather than when the page is -- for a list whose data lands
      * after the page opens, since an entity page is never rebuilt once it is on screen. The supplier runs
-     * every frame, so it must hand back something it has already built (see DetailPages.purgeView).
+     * every frame, so it must hand back something it has already built (see DetailPages.purgeList), or
+     * null while there is nothing yet, which the header shows as "loading...".
      */
-    public record LiveRefLineList(java.util.function.Supplier<RefLineList> source) implements Block {}
+    public record LiveRefLineList(String title, java.util.function.Supplier<RefLineList> source) implements Block {}
 
     /** A page: header plus blocks plus optional external links for the footer. */
     public record Page(Kind kind, String title, String subtitle, List<Block> blocks,
@@ -270,6 +271,7 @@ public class DetailScreen extends Screen {
 
     /** A nation chosen in the box: check it, and clear the box for the next one. */
     private void pickCheckupNation(String name) {
+        TownyMapMod.rememberSearch("nation", name);
         checkupNation = name;
         searchQuery = "";
         searchFocused = false;
@@ -690,11 +692,21 @@ public class DetailScreen extends Screen {
                 y = drawCollapsible(ctx, mouseX, mouseY, y, rll.title(), rll.lines().size(), rll);
             } else if (b instanceof LiveRefLineList live) {
                 RefLineList rll = live.source().get();
-                y = drawCollapsible(ctx, mouseX, mouseY, y, rll.title(), rll.lines().size(), rll);
+                y = rll == null ? drawCollapsible(ctx, mouseX, mouseY, y, live.title(), -1, live)
+                        : drawCollapsible(ctx, mouseX, mouseY, y, live.title(), rll.lines().size(), rll);
             }
         }
         return y;
     }
+
+    /**
+     * Whether a row at {@code y} reaches the visible part of the body.
+     *
+     * <p>The body is clipped, so a row outside it cannot be seen -- but drawing it anyway still costs its
+     * text layout, every frame. A long list is nearly all such rows: a nation's purge list is one per
+     * resident, and opening it laid out every one of them to show thirty.
+     */
+    private boolean onScreen(int y) { return y + LINE > bodyTop() && y - 2 < bodyBottom(); }
 
     /** Header row for a collapsible block, then its contents when open. */
     private int drawCollapsible(DrawContext ctx, int mouseX, int mouseY, int y,
@@ -712,7 +724,7 @@ public class DetailScreen extends Screen {
             ctx.fill(cLeft, y, cLeft + 1, y + 9, ACCENT);
             ctx.drawText(this.textRenderer, (isOpen ? "\u25be " : "\u25b8 ") + title, cLeft + 6, y,
                     isOpen ? 0xFFFFFFFF : VALUE, false);
-            String c = String.valueOf(count);
+            String c = count < 0 ? "loading..." : String.valueOf(count);
             int cx = cRight - this.textRenderer.getWidth(c);
             ctx.drawText(this.textRenderer, c, cx, y, LABEL, false);
             // Beside the total, so "how many of them are about" is answerable without opening the
@@ -737,12 +749,14 @@ public class DetailScreen extends Screen {
                 String txt = ref.name() + (i < nl.refs().size() - 1 ? "," : "");
                 int w = this.textRenderer.getWidth(txt);
                 if (x + w > cRight) { x = cLeft + 10; y += LINE; }
-                boolean hot = mouseX >= x && mouseX < x + w && mouseY >= y - 1 && mouseY < y + 9
-                        && mouseY >= bodyTop() && mouseY < bodyBottom();
-                // The same green the flag chips use for "on", rather than a new colour meaning the
-                // same thing. Hovering still wins, so a name never stops showing it is clickable.
-                ctx.drawText(this.textRenderer, txt, x, y, hot ? HOVER : nl.isOnline(i) ? ON_FG : LINK, false);
-                hits.add(new Hit(x, y - 1, x + w, y + 9, ref, null));
+                if (onScreen(y)) {
+                    boolean hot = mouseX >= x && mouseX < x + w && mouseY >= y - 1 && mouseY < y + 9
+                            && mouseY >= bodyTop() && mouseY < bodyBottom();
+                    // The same green the flag chips use for "on", rather than a new colour meaning the
+                    // same thing. Hovering still wins, so a name never stops showing it is clickable.
+                    ctx.drawText(this.textRenderer, txt, x, y, hot ? HOVER : nl.isOnline(i) ? ON_FG : LINK, false);
+                    hits.add(new Hit(x, y - 1, x + w, y + 9, ref, null));
+                }
                 x += w + 4;
             }
             y += LINE + 3;
@@ -750,26 +764,35 @@ public class DetailScreen extends Screen {
             for (RankGroup g : rl.groups()) {
                 int x = cLeft + 10;
                 String head = g.rank() + ": ";
-                ctx.drawText(this.textRenderer, head, x, y, LABEL, false);
+                if (onScreen(y)) ctx.drawText(this.textRenderer, head, x, y, LABEL, false);
                 x += this.textRenderer.getWidth(head);
                 for (int i = 0; i < g.refs().size(); i++) {
                     Ref ref = g.refs().get(i);
                     String txt = ref.name() + (i < g.refs().size() - 1 ? "," : "");
                     int w = this.textRenderer.getWidth(txt);
                     if (x + w > cRight) { x = cLeft + 18; y += LINE; }
-                    boolean hot = mouseX >= x && mouseX < x + w && mouseY >= y - 1 && mouseY < y + 9
-                            && mouseY >= bodyTop() && mouseY < bodyBottom();
-                    ctx.drawText(this.textRenderer, txt, x, y, hot ? HOVER : LINK, false);
-                    hits.add(new Hit(x, y - 1, x + w, y + 9, ref, null));
+                    if (onScreen(y)) {
+                        boolean hot = mouseX >= x && mouseX < x + w && mouseY >= y - 1 && mouseY < y + 9
+                                && mouseY >= bodyTop() && mouseY < bodyBottom();
+                        ctx.drawText(this.textRenderer, txt, x, y, hot ? HOVER : LINK, false);
+                        hits.add(new Hit(x, y - 1, x + w, y + 9, ref, null));
+                    }
                     x += w + 4;
                 }
                 y += LINE;
             }
             y += 3;
         } else if (body instanceof RefLineList rll) {
-            int rank = 0;
-            for (RefLine rl : rll.lines()) {
-                rank++;
+            // Every row is one LINE tall, so the rows on screen are a slice of the list: go straight to it
+            // rather than walking past everything above. One row of slack at each end.
+            List<RefLine> rows = rll.lines();
+            int listTop = y;
+            int first = Math.max(0, Math.floorDiv(bodyTop() - listTop, LINE) - 1);
+            int last = Math.min(rows.size(), Math.floorDiv(bodyBottom() - listTop, LINE) + 2);
+            for (int i = first; i < last; i++) {
+                RefLine rl = rows.get(i);
+                int rank = i + 1;
+                y = listTop + i * LINE;
                 String nm = rl.ref().name();
                 if (rll.ranked()) {
                     // Card row: a banded background, the rank set dim on the left, and the value pushed
@@ -806,13 +829,12 @@ public class DetailScreen extends Screen {
                             this.textRenderer.trimToWidth(rl.suffix(), cRight - (x + w + 5)),
                             x + w + 5, y, MUTED, false);
                 }
-                y += LINE;
             }
-            y += 3;
+            y = listTop + rows.size() * LINE + 3;
         } else if (body instanceof LineList ll) {
             for (String line : ll.lines()) {
                 for (var l : this.textRenderer.wrapLines(Text.literal(line), cRight - cLeft - 10)) {
-                    ctx.drawText(this.textRenderer, l, cLeft + 10, y, MUTED, false);
+                    if (onScreen(y)) ctx.drawText(this.textRenderer, l, cLeft + 10, y, MUTED, false);
                     y += LINE;
                 }
             }

@@ -487,11 +487,9 @@ public final class DetailPages {
 
     // ── Purges (/respurge) ──────────────────────────────────────────────────
 
-    /** One town or nation's purge block as drawn, rebuilt at most once a minute -- see purgeView. */
-    private record PurgeView(List<TownyMapMod.ResidentPurge> source, long minute, DetailScreen.RefLineList list,
-                             String next, int within7, int within14) {}
+    /** One town or nation's purge list as drawn, rebuilt at most once a minute -- see purgeList. */
+    private record PurgeView(List<TownyMapMod.ResidentPurge> source, long minute, DetailScreen.RefLineList list) {}
     private static final Map<String, PurgeView> purgeViews = new java.util.concurrent.ConcurrentHashMap<>();
-    private static final long DAY_MS = 24L * 3600 * 1000;
 
     /**
      * When each resident is purged -- the new day their last online plus 42 days lands on, after which
@@ -505,47 +503,29 @@ public final class DetailPages {
         if (residents == null || residents.isEmpty()) return;
         if (!TownyMapMod.apiKeyState().usable()) return;
         TownyMapMod.residentPurges(scope, residents);   // start the fetch while the page is being built
-        b.add(new Cols(List.of(
-                Col.live("Next purge", () -> purgeView(scope, residents).next()),
-                Col.live("Within 7 days", () -> countText(purgeView(scope, residents).within7())),
-                Col.live("Within 14 days", () -> countText(purgeView(scope, residents).within14())))));
-        b.add(new DetailScreen.LiveRefLineList(() -> purgeView(scope, residents).list()));
-    }
-
-    private static String countText(int n) {
-        return n < 0 ? "loading..." : String.valueOf(n);
+        b.add(new DetailScreen.LiveRefLineList("Purges", () -> purgeList(scope, residents)));
     }
 
     /**
-     * The purge block's content, built once per data set per minute. Its suppliers run every frame, and
-     * a big nation is a thousand rows: rebuilt per frame that was a thousand formatted strings sixty
-     * times a second. The minute is part of the key because the countdowns move.
+     * The purge list, built once per data set per minute, or null while the dates are still on their way.
+     * Asked for every frame, and a big nation is a thousand rows: rebuilt per frame that was a thousand
+     * formatted strings sixty times a second. The minute is part of the key because the countdowns move.
      */
-    private static PurgeView purgeView(String scope, List<String> residents) {
+    private static DetailScreen.RefLineList purgeList(String scope, List<String> residents) {
         List<TownyMapMod.ResidentPurge> src = TownyMapMod.residentPurges(scope, residents);
+        if (src == null) return null;
         long now = System.currentTimeMillis();
         long minute = now / 60_000L;
         PurgeView v = purgeViews.get(scope);
-        if (v != null && v.source() == src && v.minute() == minute) return v;
-        if (src == null) {
-            v = new PurgeView(null, minute, new DetailScreen.RefLineList("Purges", List.of()),
-                    "loading...", -1, -1);
-        } else {
-            List<DetailScreen.RefLine> lines = new ArrayList<>(src.size());
-            int w7 = 0, w14 = 0;
-            String next = src.isEmpty() ? "\u2014" : null;
-            for (TownyMapMod.ResidentPurge p : src) {
-                long until = p.purgeAtMs() - now;
-                if (until <= 7 * DAY_MS) w7++;
-                if (until <= 14 * DAY_MS) w14++;
-                if (next == null) next = untilText(until) + " (" + p.name() + ")";
-                lines.add(new DetailScreen.RefLine(new Ref(Kind.PLAYER, p.name()),
-                        untilText(until) + " \u00b7 last online " + ago(p.lastOnlineMs())));
-            }
-            v = new PurgeView(src, minute, new DetailScreen.RefLineList("Purges", lines), next, w7, w14);
+        if (v != null && v.source() == src && v.minute() == minute) return v.list();
+        List<DetailScreen.RefLine> lines = new ArrayList<>(src.size());
+        for (TownyMapMod.ResidentPurge p : src) {
+            lines.add(new DetailScreen.RefLine(new Ref(Kind.PLAYER, p.name()),
+                    untilText(p.purgeAtMs() - now) + " \u00b7 last online " + ago(p.lastOnlineMs())));
         }
+        v = new PurgeView(src, minute, new DetailScreen.RefLineList("Purges", lines));
         purgeViews.put(scope, v);
-        return v;
+        return v.list();
     }
 
     /** "in 3d 4h" / "in 5h 12m" / "in 40m", or "due now" once the moment has passed. */

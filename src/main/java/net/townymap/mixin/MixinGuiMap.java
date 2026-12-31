@@ -286,6 +286,7 @@ public abstract class MixinGuiMap {
                 TownyMapMod.renderMapToggles(ctx, h);
                 TownyMapMod.renderPlanningCounter(ctx, w, h);
                 TownyMapMod.renderTownSearch(ctx, w, h);
+                jumpTo(TownSearchOverlay.takePendingJump());   // a history row whose archive just loaded
                 TownyMapMod.renderArchiveBanner(ctx, w);
             }
             TownyMapMod.captureMapScreenshotIfArmed();
@@ -882,38 +883,72 @@ public abstract class MixinGuiMap {
         }
     }
 
+    /**
+     * Turns the depth test off after our surface pass, as every build has done. Resolved once: it used
+     * to be Class.forName and getMethod on every frame the map drew.
+     */
     private static void disableDepthTestIfAvailable() {
+        if (!townymap$depthResolved) townymap$resolveDepthHelpers();
+        java.lang.reflect.Method m = townymap$disableDepthTest;
+        if (m == null) return;
+        try {
+            m.invoke(null);
+        } catch (ReflectiveOperationException | RuntimeException | LinkageError ignored) {
+        }
+    }
+
+    /**
+     * Clears the main target's depth so Xaero's own arrow is not hidden under our layer, through
+     * XaeroLib's {@code TextureUtils.clearRenderTargetDepth(RenderTarget, float)}.
+     *
+     * <p>Not a no-op, whatever this used to say: XaeroLib 1.8.12 and 1.9.3 both carry the method, so it
+     * runs every frame. What changed is that it is found once instead of searched for per frame -- a
+     * class lookup and a fresh copy of the whole method array, sixty times a second. The arrow does not
+     * depend on it either way; we draw our own.
+     */
+    private static void clearDepthForXaeroArrowIfAvailable() {
+        if (!townymap$depthResolved) townymap$resolveDepthHelpers();
+        java.lang.reflect.Method m = townymap$clearRenderTargetDepth;
+        if (m == null) return;
+        try {
+            Object framebuffer = Minecraft.getInstance().getMainRenderTarget();
+            if (!m.getParameterTypes()[0].isInstance(framebuffer)) return;
+            m.invoke(null, framebuffer, 1.0F);
+        } catch (ReflectiveOperationException | RuntimeException | LinkageError ignored) {
+        }
+    }
+
+    @org.spongepowered.asm.mixin.Unique
+    private static volatile boolean townymap$depthResolved = false;
+    @org.spongepowered.asm.mixin.Unique
+    private static volatile java.lang.reflect.Method townymap$disableDepthTest;
+    @org.spongepowered.asm.mixin.Unique
+    private static volatile java.lang.reflect.Method townymap$clearRenderTargetDepth;
+
+    /** Finds both helpers, once. A missing one stays null and is skipped from then on. */
+    @org.spongepowered.asm.mixin.Unique
+    private static synchronized void townymap$resolveDepthHelpers() {
+        if (townymap$depthResolved) return;
         for (String className : new String[]{
                 "com.mojang.blaze3d.opengl.GlStateManager",
                 "com.mojang.blaze3d.platform.GlStateManager"
         }) {
             try {
-                Class<?> stateManager = Class.forName(className);
-                stateManager.getMethod("_disableDepthTest").invoke(null);
-                return;
+                townymap$disableDepthTest = Class.forName(className).getMethod("_disableDepthTest");
+                break;
             } catch (ReflectiveOperationException | RuntimeException | LinkageError ignored) {
             }
         }
-    }
-
-    /**
-     * No-op on current Xaero: {@code xaero.lib.client.graphics.util.TextureUtils} is absent from both
-     * the 26.4.2 minimap and 1.44.2 world map jars, so the loop below never finds a match. Kept because
-     * it costs nothing and would start working again if the class returns; the arrow no longer depends
-     * on it either way, since we draw our own unconditionally.
-     */
-    private static void clearDepthForXaeroArrowIfAvailable() {
         try {
-            Object framebuffer = Minecraft.getInstance().getMainRenderTarget();
             Class<?> textureUtils = Class.forName("xaero.lib.client.graphics.util.TextureUtils");
             for (Method method : textureUtils.getMethods()) {
                 if (!"clearRenderTargetDepth".equals(method.getName()) || method.getParameterCount() != 2) continue;
-                Class<?>[] params = method.getParameterTypes();
-                if (!params[0].isInstance(framebuffer) || params[1] != float.class) continue;
-                method.invoke(null, framebuffer, 1.0F);
-                return;
+                if (method.getParameterTypes()[1] != float.class) continue;
+                townymap$clearRenderTargetDepth = method;
+                break;
             }
         } catch (ReflectiveOperationException | RuntimeException | LinkageError ignored) {
         }
+        townymap$depthResolved = true;
     }
 }

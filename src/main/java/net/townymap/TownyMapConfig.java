@@ -41,6 +41,11 @@ public class TownyMapConfig {
      * put on screen, so a crash before that still leaves it to be shown.
      */
     public boolean apiKeyNoticeShown = false;
+    /** Say so when a newer version of this mod is out: a popup once, then in chat. Off, GitHub is never asked. */
+    public boolean updateNoticesEnabled = true;
+    /** The version whose popup has been read, and when they were last told, so the chat line is a daily one. */
+    public String updateToldVersion = "";
+    public long updateToldAtMs = 0L;
     /**
      * Kept as a gate throughout the minimap rendering, but no longer user-facing: the settings row was
      * removed, so {@code sanitize()} forces it back on. Without that, anyone whose config had it off
@@ -190,9 +195,9 @@ public class TownyMapConfig {
     public List<String> favoriteNations = new ArrayList<>();
     public List<String> favoritePlayers = new ArrayList<>();
     /**
-     * The entities you last opened from a search box, newest first. They live under the search bar's
-     * filter hints, which scroll to reveal them. Kinds are the same strings the favourites lists use,
-     * so one resolver serves both.
+     * What you last searched for, newest first. They live under the search bar's filter hints, which
+     * scroll to reveal them. A kind is one of town, nation and player -- the strings the favourites lists
+     * use, so one resolver serves both -- or ruin, filter and archive.
      */
     public List<RecentSearch> recentSearches = new ArrayList<>();
     /** Off stops recording. What is already stored stays until it's cleared explicitly, so toggling
@@ -203,11 +208,15 @@ public class TownyMapConfig {
      * One remembered search: what was opened and when, never where it was. A town's centre moves as it
      * claims and unclaims, so the jump is resolved fresh from the live town list every time instead of
      * from a position frozen at the moment you searched.
+     *
+     * <p>{@code name} is the typed text for a filter and the date as shown for an archive.
+     * {@code archiveDate} is the snapshot it was looked up in, as yyyymmdd, or 0 for the live map --
+     * which is also what a history saved before there was such a field reads as.
      */
-    public record RecentSearch(String kind, String name, long atMs) {}
+    public record RecentSearch(String kind, String name, long atMs, int archiveDate) {}
 
-    /** How many searches are kept. The stack shows four rows at a time, so ten is a couple of scrolls. */
-    public static final int MAX_RECENT_SEARCHES = 10;
+    /** How many searches are kept. The stack shows four rows at a time, so twenty is still a short scroll. */
+    public static final int MAX_RECENT_SEARCHES = 20;
     /**
      * squaremap world the saved selection was drawn in. Chunk keys are raw coordinates with no world
      * attached, so without this a selection made on Terra Nostra reappeared over the Moon. Defaults to
@@ -330,23 +339,50 @@ public class TownyMapConfig {
 
     // ── Persistence ──────────────────────────────────────────────────────────
     public static TownyMapConfig load() {
-        Path path = FabricLoader.getInstance().getConfigDir().resolve(FILE_NAME);
+        return load(FabricLoader.getInstance().getConfigDir().resolve(FILE_NAME));
+    }
+
+    /**
+     * Reads the settings, or starts from the defaults.
+     *
+     * <p>A file that exists but cannot be read is moved aside before the defaults are written. Writing
+     * over it was the old behaviour, and it turned one bad save -- a crash halfway through, a stray edit
+     * -- into the loss of everything in it: the API key, the favourites, the chunk groups and the search
+     * history. The copy keeps all of that recoverable, and the log says where it went.
+     */
+    static TownyMapConfig load(Path path) {
         if (Files.exists(path)) {
             try {
                 String json = Files.readString(path);
                 TownyMapConfig cfg = GSON.fromJson(json, TownyMapConfig.class);
                 if (cfg != null) {
-                    if (cfg.sanitize()) cfg.save();
+                    if (cfg.sanitize()) cfg.save(path);
                     return cfg;
                 }
             } catch (Exception e) {
-                LOGGER.warn("Failed to read config, using defaults", e);
+                Path kept = keepUnreadable(path);
+                LOGGER.warn("[TownyMap] Could not read {}, so the defaults are in use. The old file is kept as {}"
+                        + " -- your API key, favourites and history are still in it.",
+                        path.getFileName(), kept == null ? "(could not be copied)" : kept.getFileName(), e);
             }
         }
         TownyMapConfig defaults = new TownyMapConfig();
         defaults.indicatorModeDefaultMigrated = true; // born with the new default; nothing to move
-        defaults.save();
+        defaults.save(path);
         return defaults;
+    }
+
+    /** Copies an unreadable settings file to a dated name beside it. Null if even that fails. */
+    private static Path keepUnreadable(Path path) {
+        try {
+            String stamp = java.time.LocalDateTime.now()
+                    .format(java.time.format.DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss"));
+            Path copy = path.resolveSibling(path.getFileName() + ".unreadable-" + stamp);
+            Files.copy(path, copy, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+            return copy;
+        } catch (Exception e) {
+            return null;
+        }
     }
 
     /** Tolerates a key pasted with the header prefix still on it, or with stray whitespace -- both
@@ -464,7 +500,8 @@ public class TownyMapConfig {
         } else {
             ArrayList<RecentSearch> cleaned = new ArrayList<>();
             for (RecentSearch r : recentSearches) {
-                if (r == null || r.kind() == null || r.name() == null || r.name().isBlank()) continue;
+                if (r == null || r.kind() == null || r.kind().isBlank()
+                        || r.name() == null || r.name().isBlank()) continue;
                 cleaned.add(r);
                 if (cleaned.size() >= MAX_RECENT_SEARCHES) break;
             }
@@ -635,6 +672,8 @@ public class TownyMapConfig {
             "earthMcApiKey",
             // Bookkeeping: resetting the options should not make the first-run notice reappear.
             "apiKeyNoticeShown",
+            // Likewise: nor should it repeat the day's word about a new version.
+            "updateToldVersion", "updateToldAtMs",
             // What the user has collected, not a setting: resetting the options should not empty it.
             "recentSearches",
             // Bookkeeping. Copying a fresh false over it would re-run the migration and could drag a
@@ -664,9 +703,13 @@ public class TownyMapConfig {
     }
 
     public void save() {
-        Path path = FabricLoader.getInstance().getConfigDir().resolve(FILE_NAME);
+        save(FabricLoader.getInstance().getConfigDir().resolve(FILE_NAME));
+    }
+
+    /** Written beside the old file and renamed over it, so a save cut short cannot leave half a file. */
+    void save(Path path) {
         try {
-            Files.writeString(path, GSON.toJson(this));
+            net.townymap.util.AtomicFiles.writeString(path, GSON.toJson(this));
         } catch (IOException e) {
             LOGGER.warn("Failed to write config", e);
         }

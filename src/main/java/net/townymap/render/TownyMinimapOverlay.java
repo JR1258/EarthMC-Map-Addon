@@ -510,6 +510,24 @@ public final class TownyMinimapOverlay {
         lastWaypointConfigReadAtMs = now;
 
         WaypointDrawConfig result = cachedWaypointDrawConfig;
+        // Through Xaero's own config first: that is the profile the player is actually on, and it is
+        // already in memory. The file below is only ever default.cfg, so a player on any other profile
+        // got another profile's opacity, scale and distance -- and it meant a disk read every second.
+        if (xaeroOptionValue("WAYPOINTS_ON_MINIMAP") instanceof Boolean onMinimap) {
+            int opacity = xaeroOptionValue("WAYPOINT_OPACITY_ON_MINIMAP") instanceof Number n
+                    ? clamp(n.intValue(), 0, 100) : result.opacity();
+            float iconScale = xaeroOptionValue("WAYPOINT_ICON_SCALE_ON_MINIMAP") instanceof Number n
+                    ? waypointIconScaleFromConfig(n.intValue()) : result.iconScale();
+            double maxDistance = xaeroOptionValue("WAYPOINT_MAX_DISTANCE") instanceof Number n
+                    ? Math.max(0, n.intValue()) : result.maxDistance();
+            boolean dimensionScale = xaeroOptionValue("WAYPOINT_MAX_DISTANCE_DIMENSION_SCALE") instanceof Boolean b
+                    ? b : result.dimensionScaleDistance();
+            boolean temporaryGlobal = xaeroOptionValue("TEMPORARY_WAYPOINTS_GLOBAL") instanceof Boolean b
+                    ? b : result.temporaryWaypointsGlobal();
+            cachedWaypointDrawConfig = new WaypointDrawConfig(onMinimap, opacity, iconScale,
+                    maxDistance, dimensionScale, temporaryGlobal);
+            return cachedWaypointDrawConfig;
+        }
         Path path = FabricLoader.getInstance().getConfigDir()
                 .resolve("xaero/minimap/profiles/default.cfg");
         if (!Files.exists(path)) return result;
@@ -547,7 +565,10 @@ public final class TownyMinimapOverlay {
     }
 
     private static float waypointIconScaleFromConfig(String value) {
-        int configured = parseInt(value, 0);
+        return waypointIconScaleFromConfig(parseInt(value, 0));
+    }
+
+    private static float waypointIconScaleFromConfig(int configured) {
         if (configured <= 0) return 1.0F;
         return Math.max(1.0F, Math.min(8.0F, configured));
     }
@@ -1796,6 +1817,34 @@ public final class TownyMinimapOverlay {
             return true;
         } catch (ReflectiveOperationException | RuntimeException | LinkageError ignored) {
             return false;
+        }
+    }
+
+    /** Option objects looked up by field name, once each; a field this Xaero lacks maps to NO_OPTION. */
+    private static final java.util.Map<String, Object> xaeroOptionsByName =
+            new java.util.concurrent.ConcurrentHashMap<>();
+    private static final Object NO_OPTION = new Object();
+
+    /**
+     * One of Xaero's minimap options by its field name in MinimapProfiledConfigOptions, read through
+     * its config manager -- the effective value on the profile in use. Null when this Xaero has no such
+     * option or the manager is not up yet, so every caller keeps a fallback.
+     */
+    public static Object xaeroOptionValue(String field) {
+        if (!resolveXaeroConfig()) return null;
+        Object option = xaeroOptionsByName.computeIfAbsent(field, f -> {
+            try {
+                return Class.forName("xaero.hud.minimap.common.config.option.MinimapProfiledConfigOptions")
+                        .getField(f).get(null);
+            } catch (ReflectiveOperationException | RuntimeException | LinkageError e) {
+                return NO_OPTION;
+            }
+        });
+        if (option == NO_OPTION || option == null) return null;
+        try {
+            return xaeroGetEffective.invoke(xaeroConfigManager, option);
+        } catch (ReflectiveOperationException | RuntimeException | LinkageError ignored) {
+            return null;
         }
     }
 

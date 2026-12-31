@@ -79,17 +79,28 @@ public final class CustomOverlayManager {
     private static volatile long iceFetchedAtMs = 0L;
     private static volatile boolean iceLoading = false;
     private static volatile String iceEtag = null;
-    private static final java.net.http.HttpClient ICE_HTTP = java.net.http.HttpClient.newBuilder()
-            .connectTimeout(java.time.Duration.ofSeconds(10))
-            .followRedirects(java.net.http.HttpClient.Redirect.NORMAL)
-            .build();
+    /**
+     * When a fetch was last STARTED. The wait below keys off this, never off a success: called every
+     * frame the Ice Highways mode is on, a throttle that only armed when a download worked started a
+     * new download on every frame while the source was failing -- 258 attempts in 5 seconds with the
+     * network off, a warning each. Same latch as the alliance and selfPlayer runaways before it.
+     */
+    private static volatile long iceAttemptAtMs = 0L;
+    private static final long ICE_RETRY_MIN_MS = 5L * 60 * 1000, ICE_RETRY_MAX_MS = 60L * 60 * 1000;
+    /** How long to wait after a failed fetch; doubles while the source keeps failing. */
+    private static volatile long iceRetryMs = ICE_RETRY_MIN_MS;
+    private static volatile boolean iceFailedLast = false;
 
     /** Fetches the highway map if it has never been loaded or the copy in hand has gone stale. */
     public static void ensureIceHighways() {
         long now = System.currentTimeMillis();
-        if (iceLoading || now - iceFetchedAtMs < ICE_REFRESH_MS) return;
+        if (iceLoading) return;
+        long wait = iceFailedLast ? iceRetryMs : ICE_REFRESH_MS;
+        if (iceAttemptAtMs > 0 && now - iceAttemptAtMs < wait) return;
         iceLoading = true;
+        iceAttemptAtMs = now;
         EXEC.execute(() -> {
+            boolean ok = false;
             try {
                 var req = java.net.http.HttpRequest.newBuilder(java.net.URI.create(ICE_HIGHWAYS_URL))
                         .timeout(java.time.Duration.ofSeconds(20))
@@ -97,10 +108,13 @@ public final class CustomOverlayManager {
                         .header("Accept-Encoding", "gzip");
                 String tag = iceEtag;
                 if (tag != null) req.header("If-None-Match", tag);
-                var resp = ICE_HTTP.send(req.GET().build(),
+                // The shared client: it honours the system proxy and the IPv4/IPv6 fallback, which a
+                // client of its own did not.
+                var resp = net.townymap.util.HttpStack.client().send(req.GET().build(),
                         java.net.http.HttpResponse.BodyHandlers.ofByteArray());
                 if (resp.statusCode() == 304) {           // unchanged: keep what we have, cost one header
                     iceFetchedAtMs = System.currentTimeMillis();
+                    ok = true;
                     return;
                 }
                 if (resp.statusCode() != 200) {
@@ -113,12 +127,22 @@ public final class CustomOverlayManager {
                 parseAny(JsonParser.parseString(decodeBody(resp)), lines, markers);
                 iceData = new Data(List.copyOf(lines), List.copyOf(markers));
                 iceFetchedAtMs = System.currentTimeMillis();
+                ok = true;
                 LOGGER.info("[TownyMap] Ice highways: {} routes, {} stations",
                         iceData.lines().size(), iceData.markers().size());
             } catch (Exception e) {
-                // The layer simply stays empty; it is a nice-to-have over someone else's data.
-                LOGGER.warn("[TownyMap] Could not load the ice highway map: {}", e.getMessage());
+                // The layer simply stays empty; it is a nice-to-have over someone else's data. toString,
+                // not getMessage: an unreachable host has no message, and "null" told nobody anything.
+                LOGGER.warn("[TownyMap] Could not load the ice highway map: {}", e.toString());
             } finally {
+                if (ok) {
+                    iceFailedLast = false;
+                    iceRetryMs = ICE_RETRY_MIN_MS;
+                } else {
+                    // The first failure waits the minimum; each one after doubles it, up to an hour.
+                    if (iceFailedLast) iceRetryMs = Math.min(ICE_RETRY_MAX_MS, iceRetryMs * 2);
+                    iceFailedLast = true;
+                }
                 iceLoading = false;
             }
         });

@@ -76,7 +76,13 @@ public class SquaremapApiClient {
         if (idle < IDLE_AFTER_MS) return base;
         return base * (idle < LONG_IDLE_AFTER_MS ? IDLE_FACTOR : LONG_IDLE_FACTOR);
     }
-    private static final long PLAYER_HISTORY_SAVE_DELAY_MS = 2_000L;
+    /**
+     * How long a change to the last-seen history waits before it is written. The feed changes every
+     * poll -- once a second on the world map -- and two seconds here meant the whole 150 KB file was
+     * rewritten every few seconds for as long as the game ran. A minute loses nothing that matters, and
+     * the history is also written on the way out, see {@link #stop()}.
+     */
+    private static final long PLAYER_HISTORY_SAVE_DELAY_MS = 60_000L;
     private static final Pattern BOLD_TEXT =
             Pattern.compile("(?is)<b[^>]*>(.*?)</b>");
     private static final Pattern HTML_TAG =
@@ -125,6 +131,13 @@ public class SquaremapApiClient {
      * 47, so the second world is nearly free.
      */
     private volatile Map<String, List<TownData>> townsByWorld = Map.of();
+    /**
+     * Serialises every read-modify-write of townsByWorld and the overrides. They are published as
+     * immutable copies, which makes reads safe, but two writers -- a markers fetch on its thread and an
+     * API claim override on the client thread -- could each copy the old map and the later write would
+     * silently undo the earlier one.
+     */
+    private final Object townsLock = new Object();
     /**
      * world + town key -> geometry the API gave us, standing in until the map publishes the same claims.
      *
@@ -175,8 +188,16 @@ public class SquaremapApiClient {
     private volatile long lastMarkerFetchMs = 0;
     // lastMarkerFetchMs records when a fetch STARTED, so it cannot answer "how old is the data on
     // screen" -- a run of failures keeps bumping it while the claims go stale. These two track the
-    // outcome instead: the last time claims actually landed, and whether the newest attempt failed.
-    private volatile long lastMarkerSuccessMs = 0;
+    // outcome instead, per world: the last time claims actually landed, and why the newest attempt
+    // failed. Per world because the status line describes the world on screen, and a Moon file that
+    // came back empty says nothing about Terra Nostra's claims.
+    private final Map<String, Long> markerSuccessByWorld = new ConcurrentHashMap<>();
+    /** world -> why its last claims fetch failed ("" when no reason is known); absent while it works. */
+    private final Map<String, String> markerFailureByWorld = new ConcurrentHashMap<>();
+    /** world -> how many suspect markers files in a row -- see {@link #suspectMarkers}. */
+    private final Map<String, Integer> suspectMarkerRuns = new ConcurrentHashMap<>();
+    /** A readable but suspect file is believed once it has come back this many times in a row. */
+    private static final int SUSPECT_MARKERS_BELIEVED_AFTER = 3;
     /** Server-stated minimum seconds between fetches, per URL -- see {@link #cacheFloorMs(String)}. */
     private final Map<String, Long> maxAgeMs = new ConcurrentHashMap<>();
 
@@ -239,16 +260,6 @@ public class SquaremapApiClient {
     private final Map<String, String> lastModified = new ConcurrentHashMap<>();
     /** Unique instance: get() returns this when the server said 304, so it is distinct from any body. */
     private static final String NOT_MODIFIED = new String("__not_modified__");
-    private volatile boolean markerFetchFailing = false;
-
-    /**
-     * Why the claims fetch last failed, in a few words, or null when it is working.
-     *
-     * <p>"Claims unavailable" on its own is a dead end for whoever has to act on it: a timeout, a
-     * blocked host and an HTTP 403 all read identically, and only one of them is anybody's fault.
-     * The reason was already being logged -- it was just thrown away before reaching the screen.
-     */
-    private volatile String markerFailure = null;
     private volatile long lastMarkerTickCheckMs = 0;
     private volatile long lastPlayerFetchMs = 0;
 
@@ -294,6 +305,18 @@ public class SquaremapApiClient {
     /** One world's towns from the live map, whether or not an archive snapshot is being shown. */
     public List<TownData> getLiveTowns(String world) {
         return townsByWorld.getOrDefault(world, List.of());
+    }
+
+    /**
+     * Every town the live map holds, by its map name, each once across every world -- never an archive
+     * snapshot. What a server-wide sweep should ask about: a town with a Moon outpost is one town.
+     */
+    public List<String> liveTownNames() {
+        Map<String, String> byKey = new HashMap<>();
+        for (List<TownData> towns : townsByWorld.values()) {
+            for (TownData t : towns) byKey.putIfAbsent(t.key(), t.name());
+        }
+        return List.copyOf(byKey.values());
     }
 
     /** Lower-case keys of every town the live map holds, across every world loaded. */
@@ -356,24 +379,28 @@ public class SquaremapApiClient {
      */
     public void overrideTownGeometry(String world, TownData replacement) {
         if (replacement == null || world == null) return;
-        String key = overrideKey(world, replacement.key());
-        Map<String, TownData> next = new HashMap<>(townGeometryOverrides);
-        next.put(key, replacement);
-        townGeometryOverrides = Map.copyOf(next);
-        townGeometryOverrideAt.put(key, System.currentTimeMillis());
-        applyGeometryOverrides(world);
+        synchronized (townsLock) {
+            String key = overrideKey(world, replacement.key());
+            Map<String, TownData> next = new HashMap<>(townGeometryOverrides);
+            next.put(key, replacement);
+            townGeometryOverrides = Map.copyOf(next);
+            townGeometryOverrideAt.put(key, System.currentTimeMillis());
+            applyGeometryOverrides(world);
+        }
     }
 
     /** Drops an override, so the town goes back to whatever the map says. */
     public void clearTownGeometryOverride(String world, String townKey) {
         if (townKey == null || world == null) return;
-        String key = overrideKey(world, townKey);
-        if (!townGeometryOverrides.containsKey(key)) return;
-        Map<String, TownData> next = new HashMap<>(townGeometryOverrides);
-        next.remove(key);
-        townGeometryOverrides = Map.copyOf(next);
-        townGeometryOverrideAt.remove(key);
-        applyGeometryOverrides(world);
+        synchronized (townsLock) {
+            String key = overrideKey(world, townKey);
+            if (!townGeometryOverrides.containsKey(key)) return;
+            Map<String, TownData> next = new HashMap<>(townGeometryOverrides);
+            next.remove(key);
+            townGeometryOverrides = Map.copyOf(next);
+            townGeometryOverrideAt.remove(key);
+            applyGeometryOverrides(world);
+        }
     }
 
     /**
@@ -384,6 +411,10 @@ public class SquaremapApiClient {
      * -- which also means an override cannot outlive the lag it was compensating for.
      */
     private void dropSatisfiedOverrides(String world, List<TownData> parsed) {
+        synchronized (townsLock) { dropSatisfiedOverridesLocked(world, parsed); }
+    }
+
+    private void dropSatisfiedOverridesLocked(String world, List<TownData> parsed) {
         Map<String, TownData> overrides = townGeometryOverrides;
         if (overrides.isEmpty()) return;
         List<String> done = new ArrayList<>();
@@ -411,6 +442,10 @@ public class SquaremapApiClient {
 
     /** Swaps the overridden towns into the published list, so every reader sees one town list. */
     private void applyGeometryOverrides(String world) {
+        synchronized (townsLock) { applyGeometryOverridesLocked(world); }
+    }
+
+    private void applyGeometryOverridesLocked(String world) {
         Map<String, TownData> overrides = townGeometryOverrides;
         List<TownData> current = townsByWorld.getOrDefault(world, List.of());
         if (current.isEmpty()) return;
@@ -427,11 +462,19 @@ public class SquaremapApiClient {
         townsByWorld = Map.copyOf(next);
     }
     public boolean isArchiveActive()            { return archiveTowns != null; }
-    /** When claims last actually landed, or 0 if none have yet. Not the same as the last attempt. */
-    public long lastClaimsSuccessMs()           { return lastMarkerSuccessMs; }
-    /** True if the most recent claims fetch failed; cleared by the next one that succeeds. */
-    public boolean isClaimsFetchFailing()       { return markerFetchFailing; }
-    public String claimsFailure()               { return markerFailure; }
+    /** When claims for the world on screen last actually landed, or 0 if none have yet. */
+    public long lastClaimsSuccessMs() {
+        return markerSuccessByWorld.getOrDefault(TownyMapMod.activeWorldKey(), 0L);
+    }
+    /** True if the newest claims fetch for the world on screen failed; cleared by the next good one. */
+    public boolean isClaimsFetchFailing()       { return markerFailureByWorld.containsKey(TownyMapMod.activeWorldKey()); }
+    /**
+     * Why the claims fetch for the world on screen last failed, in a few words, or null when it works.
+     *
+     * <p>"Claims unavailable" on its own is a dead end for whoever has to act on it: a timeout, a
+     * blocked host and an HTTP 403 all read identically, and only one of them is anybody's fault.
+     */
+    public String claimsFailure()               { return markerFailureByWorld.get(TownyMapMod.activeWorldKey()); }
     public void setArchiveTowns(List<TownData> t) { archiveTowns = t == null ? null : List.copyOf(t); }
     public void clearArchive()                  { archiveTowns = null; lastMarkerFetchMs = 0; }
     /** Resident count parsed from the squaremap popup, or -1 if that town's popup had none. */
@@ -725,38 +768,80 @@ public class SquaremapApiClient {
      * than being mistaken for the new world's data -- and is worth keeping, not discarding.
      */
     private void fetchMarkersFor(String world) {
-        String json = get(config.markersUrl(world), reason -> markerFailure = reason);
+        String url = config.markersUrl(world);
+        String json = get(url, reason -> markerFailureByWorld.put(world, reason == null ? "" : reason));
         if (json == NOT_MODIFIED) {
             // Unchanged is a success: the data on screen is current, there was just nothing to send.
-            lastMarkerSuccessMs = System.currentTimeMillis();
-            markerFetchFailing = false;
-            markerFailure = null;
+            noteMarkersLanded(world);
             return;
         }
         if (json == null) {
-            markerFetchFailing = true;
+            markerFailureByWorld.putIfAbsent(world, "");
             return;
         }
         ParsedMarkers parsed = parseMarkers(json);
-        List<TownData> current = townsByWorld.getOrDefault(world, List.of());
-        List<TownData> updated = reuseUnchangedTowns(current, parsed.towns());
-        if (updated != current) {
-            Map<String, List<TownData>> next = new HashMap<>(townsByWorld);
-            next.put(world, updated);
-            townsByWorld = Map.copyOf(next);
-            LOGGER.info("[TownyMap] Loaded {} town polygons for {}", updated.size(), world);
-            dropSatisfiedOverrides(world, updated);
-            applyGeometryOverrides(world);
-        } else {
-            LOGGER.debug("[TownyMap] Town polygons unchanged for {}", world);
+        boolean applied;
+        synchronized (townsLock) {
+            List<TownData> current = townsByWorld.getOrDefault(world, List.of());
+            String suspect = suspectMarkers(current.size(), parsed.towns().size(), parsed.readable());
+            if (suspect != null) {
+                int run = parsed.readable() ? suspectMarkerRuns.merge(world, 1, Integer::sum) : 0;
+                if (!parsed.readable() || run < SUSPECT_MARKERS_BELIEVED_AFTER) {
+                    // Keep what is on screen, and forget this copy's validators: kept, they would have the
+                    // next poll answered "unchanged", and this copy would be all the server confirmed until
+                    // it next regenerated the file.
+                    etags.remove(url);
+                    lastModified.remove(url);
+                    markerFailureByWorld.put(world, suspect);
+                    LOGGER.warn("[TownyMap] {} for {} while {} towns are held -- keeping the claims on screen",
+                            suspect, world, current.size());
+                    return;
+                }
+                LOGGER.warn("[TownyMap] {} for {}, {} times in a row -- taking it as the map's real state",
+                        suspect, world, run);
+            }
+            suspectMarkerRuns.remove(world);
+            List<TownData> updated = reuseUnchangedTowns(current, parsed.towns());
+            applied = updated != current;
+            if (applied) {
+                Map<String, List<TownData>> next = new HashMap<>(townsByWorld);
+                next.put(world, updated);
+                townsByWorld = Map.copyOf(next);
+                LOGGER.info("[TownyMap] Loaded {} town polygons for {}", updated.size(), world);
+                dropSatisfiedOverrides(world, updated);
+                applyGeometryOverrides(world);
+            } else {
+                LOGGER.debug("[TownyMap] Town polygons unchanged for {}", world);
+            }
+            Map<String, ParsedMarkers> nextMeta = new HashMap<>(markersByWorld);
+            nextMeta.put(world, parsed);
+            markersByWorld = Map.copyOf(nextMeta);
         }
-        Map<String, ParsedMarkers> nextMeta = new HashMap<>(markersByWorld);
-        nextMeta.put(world, parsed);
-        markersByWorld = Map.copyOf(nextMeta);
-        lastMarkerSuccessMs = System.currentTimeMillis();
-        markerFetchFailing = false;
-        markerFailure = null;
-        if (updated != current) TownyMapMod.onTownMarkersUpdated();
+        noteMarkersLanded(world);
+        if (applied) TownyMapMod.onTownMarkersUpdated();
+    }
+
+    private void noteMarkersLanded(String world) {
+        markerSuccessByWorld.put(world, System.currentTimeMillis());
+        markerFailureByWorld.remove(world);
+    }
+
+    /**
+     * Why a freshly read markers file should not replace the claims on screen, or null when it may.
+     *
+     * <p>On 2026-12-31, while EarthMC restarted, the Moon's file came back as a perfectly valid document
+     * with no towns in it, and the mod replaced the Moon's 421 claims with nothing for two minutes --
+     * reporting success all the while. A world does not lose every town, or half of them, between two
+     * polls. So a file like that is held back, and only believed if it keeps coming back: a real reset
+     * repeats, a restart does not. A file that cannot be read at all is never believed.
+     */
+    static String suspectMarkers(int held, int fresh, boolean readable) {
+        if (!readable) return "the map file could not be read";
+        if (held > 0 && fresh == 0) return "the map file came back empty";
+        if (held >= 100 && fresh < held / 2) {
+            return "the map file came back with " + fresh + " of " + held + " towns";
+        }
+        return null;
     }
 
     /**
@@ -925,7 +1010,7 @@ public class SquaremapApiClient {
     private void savePlayerHistoryNow() {
         Path path = FabricLoader.getInstance().getConfigDir().resolve(PLAYER_HISTORY_FILE);
         try {
-            Files.writeString(path, GSON.toJson(playerHistory));
+            net.townymap.util.AtomicFiles.writeString(path, GSON.toJson(playerHistory));
         } catch (Exception e) {
             LOGGER.warn("[TownyMap] Failed to write player history", e);
         }
@@ -993,9 +1078,12 @@ public class SquaremapApiClient {
         noteCachePolicy(url, resp);
         if (resp.statusCode() == 304) return new Fetch(NOT_MODIFIED, null);
         if (resp.statusCode() == 200) {
+            // Decoded BEFORE the validators are kept. A body that cannot be decoded must not leave its
+            // ETag behind, or the next poll is answered "unchanged" and the bad copy is never replaced.
+            String body = decodeBody(resp);
             resp.headers().firstValue("ETag").ifPresent(tag -> etags.put(url, tag));
             resp.headers().firstValue("Last-Modified").ifPresent(d -> lastModified.put(url, d));
-            return new Fetch(decodeBody(resp), null);
+            return new Fetch(body, null);
         }
         return new Fetch(null, statusReason(resp));
     }
@@ -1004,17 +1092,45 @@ public class SquaremapApiClient {
         if (f.failure() == null) {
             // The far end answered, so whatever path carried it is working.
             net.townymap.util.HttpStack.noteSuccess();
+            failureLoggedAt.remove(url);   // the next failure is news again
+            failuresSinceLogged.remove(url);
             return f.body();
         }
-        LOGGER.warn("[TownyMap] {} from {}", f.failure(), url);
+        logFailure(url, f.failure() + " from " + url);
         if (onFailure != null) onFailure.accept(f.failure());
         return null;
     }
 
     private String reportFailure(String url, Exception e, java.util.function.Consumer<String> onFailure) {
-        LOGGER.warn("[TownyMap] Request failed for {}: {}", url, e.getMessage());
+        logFailure(url, "Request failed for " + url + ": " + e.getMessage());
         if (onFailure != null) onFailure.accept(describeWithStack(e));
         return null;
+    }
+
+    /** url -> when a failure of it was last written to the log. */
+    private final Map<String, Long> failureLoggedAt = new ConcurrentHashMap<>();
+    /** url -> failures since that line, reported with the next one. */
+    private final Map<String, Integer> failuresSinceLogged = new ConcurrentHashMap<>();
+    private static final long FAILURE_LOG_EVERY_MS = 300_000L;
+
+    /**
+     * Logs a failed request, once per address every five minutes while it keeps failing.
+     *
+     * <p>The player feed is polled every one to three seconds, so an outage used to write a warning per
+     * poll -- 34 of them in two minutes during EarthMC's restart on 2026-12-31 -- which buries everything
+     * else in the log. The first failure is logged at once, and so is the first after a recovery.
+     */
+    private void logFailure(String url, String line) {
+        long now = System.currentTimeMillis();
+        Long last = failureLoggedAt.get(url);
+        if (last != null && now - last < FAILURE_LOG_EVERY_MS) {
+            failuresSinceLogged.merge(url, 1, Integer::sum);
+            return;
+        }
+        failureLoggedAt.put(url, now);
+        Integer quiet = failuresSinceLogged.remove(url);
+        LOGGER.warn("[TownyMap] {}{}", line,
+                quiet == null ? "" : " (and " + quiet + " more like it since the last report)");
     }
 
     private static String hostOf(String url) {
@@ -1074,7 +1190,7 @@ public class SquaremapApiClient {
     }
 
     /** Inflates the body when the server honoured our gzip request; returns plain text otherwise. */
-    private static String decodeBody(HttpResponse<byte[]> resp) throws java.io.IOException {
+    static String decodeBody(HttpResponse<byte[]> resp) throws java.io.IOException {
         boolean gzip = resp.headers().firstValue("Content-Encoding")
                 .map(v -> v.toLowerCase(java.util.Locale.ROOT).contains("gzip")).orElse(false);
         byte[] body = resp.body();
@@ -1097,7 +1213,8 @@ public class SquaremapApiClient {
                                  Map<String, Integer> residents,
                                  Map<String, String> residentTowns,
                                  Map<String, MapTownFacts> facts,
-                                 Map<String, String> capitalNames) {}
+                                 Map<String, String> capitalNames,
+                                 boolean readable) {}
 
     private ParsedMarkers parseMarkers(String json) {
         List<TownData> towns = new ArrayList<>();
@@ -1109,12 +1226,13 @@ public class SquaremapApiClient {
         int markerFailures = 0;
         Map<String, String> nations = new HashMap<>();
         Set<String> capitals = new HashSet<>();
+        boolean readable = true;
         try {
             JsonElement root = JsonParser.parseString(json);
             if (!root.isJsonArray()) {
                 LOGGER.warn("[TownyMap] markers.json: expected top-level array");
                 return new ParsedMarkers(towns, Map.of(), Map.of(), Set.of(), Map.of(), Map.of(),
-                        Map.of(), Map.of());
+                        Map.of(), Map.of(), false);
             }
 
             for (JsonElement layerEl : root.getAsJsonArray()) {
@@ -1198,6 +1316,7 @@ public class SquaremapApiClient {
                 }
             }
         } catch (Exception e) {
+            readable = false;   // what was parsed before the fault is a fragment, not the map
             LOGGER.error("[TownyMap] Failed to parse markers.json", e);
         }
         if (markerFailures > 0) {
@@ -1205,7 +1324,7 @@ public class SquaremapApiClient {
         }
         return new ParsedMarkers(towns, Map.copyOf(mayors), Map.copyOf(nations), Set.copyOf(capitals),
                 Map.copyOf(residents), Map.copyOf(residentTown), Map.copyOf(facts),
-                Map.copyOf(capitalNames));
+                Map.copyOf(capitalNames), readable);
     }
 
     private int[][] parseRing(JsonArray arr) {

@@ -1,0 +1,12 @@
+// Gradle init script for tools/combine/combine.sh: prints this project's class path (Fabric Loader, Mixin, Mod Menu,
+// ASM, Gson, Minecraft). It builds nothing and deploys nothing.
+allprojects { afterEvaluate { p ->
+    p.tasks.register('printCombineClasspath') { doLast {
+        def files = { String name ->
+            def c = p.configurations.findByName(name)
+            c == null ? [] : (c.incoming.artifactView { it.lenient = true }.files.files as List)
+        }
+        def all = files('compileClasspath') + files('runtimeClasspath')
+        println 'CP::' + all.findAll { it.exists() }.collect { it.absolutePath }.unique().join(File.pathSeparator)
+    } }
+} }

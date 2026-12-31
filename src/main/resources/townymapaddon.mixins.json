@@ -5,6 +5,7 @@
   "compatibilityLevel": "JAVA_21",
   "client": [
     "CycleButtonAccessor",
+    "GuiMouseAccessor",
     "MixinCommonMinimapRenderer",
     "MixinGuiMap",
     "MixinInfoDisplayRenderer",

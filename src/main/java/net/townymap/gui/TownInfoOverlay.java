@@ -144,6 +144,7 @@ public final class TownInfoOverlay {
         matrices.pushMatrix();
         matrices.translate(bx, by);
         matrices.scale(scale, scale);
+        UiScale.pushMouse(ctx, bx, by, scale);   // or Expand and Route never light up
         try {
             // Background + border
             ctx.fill(-1, -1, boxW + 1, boxH + 1, BORDER_COLOR);
@@ -177,6 +178,7 @@ public final class TownInfoOverlay {
                 drawButtons(ctx, tr, 0, boxH - PADDING - BUTTON_HEIGHT + 2, boxW, mx, my);
             }
         } finally {
+            UiScale.popMouse(ctx);
             matrices.popMatrix();
         }
     }

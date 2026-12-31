@@ -9,7 +9,8 @@
     "MixinGuiMap",
     "MixinInfoDisplayRenderer",
     "MixinMinimapModuleRenderer",
-    "MixinWaypointMapRenderer"
+    "MixinWaypointMapRenderer",
+    "MouseButtonAccessor"
   ],
   "injectors": {
     "defaultRequire": 0

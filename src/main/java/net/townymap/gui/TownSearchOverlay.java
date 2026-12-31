@@ -95,6 +95,15 @@ public final class TownSearchOverlay {
     private static int stackSelected = -1;
     /** A left-drag that started on the scrollbar is moving the thumb. */
     private static boolean stackDragging = false;
+    /** How long a filter has to stand in the bar before typing over it means you were done with it. */
+    private static final long FILTER_READ_MS = 2_000L;
+    /** Typed text the history has not been offered yet, and when it was last changed -- see noteEdit. */
+    private static String unsavedQuery = "";
+    private static long unsavedSince = 0L;
+    /** A history row from another snapshot, waiting for that archive to load -- see openRecent. */
+    private static TownyMapConfig.RecentSearch pendingRecent = null;
+    /** Where the map goes once it has. A click hands its jump straight back; this one has no click left. */
+    private static MapJumpTarget pendingJump = null;
 
     /** The nation currently selected in the panel (via a capital-star click or a nation search), else null. */
     public static String selectedNationName() {
@@ -190,6 +199,7 @@ public final class TownSearchOverlay {
         TownyMapMod.setTextInputActive(focused);   // SDL only sends characters while text input is on
         tickTextDrag(mc, sw);    // follow a left-drag over the bar (updates the caret/selection)
         tickStackDrag(mc);       // follow a left-drag down the stack's scrollbar
+        tickPendingRecent(towns);
 
         if (!focused) refreshDynamicFilter(towns, townDetails);
         // Results are needed before layout: the bar widens to fit the longest row, so nothing is ellipsised.
@@ -203,6 +213,8 @@ public final class TownSearchOverlay {
         int x = left(sw);
         int y = top();
         boolean scaled = UiScale.active();   // shrink around the bar's CENTRE so a centred bar stays centred
+        barScaleCx = x + W / 2.0;
+        barScaleCy = y + ROW_HEIGHT / 2.0;
         if (scaled) UiScale.push(ctx, x + W / 2f, y + ROW_HEIGHT / 2f);
         int border = focused ? ACTIVE_BORDER : BORDER;
 
@@ -223,10 +235,12 @@ public final class TownSearchOverlay {
         boolean ch = false;
         net.minecraft.client.Minecraft hmc = net.minecraft.client.Minecraft.getInstance();
         if (hmc != null && hmc.getWindow() != null && hmc.getWindow().getScreenWidth() > 0) {
-            double hmx = hmc.mouseHandler.xpos() * hmc.getWindow().getGuiScaledWidth()
-                    / (double) hmc.getWindow().getScreenWidth();
-            double hmy = hmc.mouseHandler.ypos() * hmc.getWindow().getGuiScaledHeight()
-                    / (double) hmc.getWindow().getScreenHeight();
+            // Into the bar's own space, the one these rects are laid out in -- the same move the click
+            // makes. Read raw, the highlight lit up where the button would sit at 100 %, not where it is.
+            double hmx = unscaleBarX(hmc.mouseHandler.xpos() * hmc.getWindow().getGuiScaledWidth()
+                    / (double) hmc.getWindow().getScreenWidth());
+            double hmy = unscaleBarY(hmc.mouseHandler.ypos() * hmc.getWindow().getGuiScaledHeight()
+                    / (double) hmc.getWindow().getScreenHeight());
             eh = hmx >= ex && hmx <= expandX2 && hmy >= y && hmy <= expandY2;
             ch = clearVisible && hmx >= clearX1 && hmx <= clearX2 && hmy >= clearY1 && hmy <= clearY2;
         }
@@ -424,7 +438,7 @@ public final class TownSearchOverlay {
                 if (inside(barMx, barMy, x, rowY, panelWidth, ROW_HEIGHT)) {
                     selected = i;
                     Result result = results.get(i);
-                    focused = false;
+                    unfocus();
                     select(result);
                     return ClickResult.jump(result.target());
                 }
@@ -433,7 +447,7 @@ public final class TownSearchOverlay {
 
         // Click landed outside the search UI: just close the dropdown. Do NOT clear the selected info here —
         // that's deferred to the map click-away dismiss (armMapClickDismiss), so panning keeps the result up.
-        focused = false;
+        unfocus();
         textDragging = false;
         selAnchor = -1;
         return ClickResult.none();
@@ -504,7 +518,7 @@ public final class TownSearchOverlay {
                 playerDetails, playerHistory, apiNations, nationDetails);
 
         if (keyCode == InputConstants.KEY_ESCAPE) {
-            focused = false;
+            unfocus();
             selAnchor = -1;
             return ClickResult.consumedResult();
         }
@@ -574,7 +588,7 @@ public final class TownSearchOverlay {
             }
             if (!results.isEmpty()) {
                 Result result = results.get(Math.min(selected, results.size() - 1));
-                focused = false;
+                unfocus();
                 select(result);
                 return ClickResult.jump(result.target());
             }
@@ -593,10 +607,47 @@ public final class TownSearchOverlay {
 
     /** Post-edit housekeeping: reset the result cursor and rebuild the dropdown. */
     private static void afterEdit() {
+        noteEdit();
+        pendingRecent = null;   // searching for something else now
         selected = 0;
         resetStack();
         invalidateResults();
         clearSelection();
+    }
+
+    /**
+     * Saves a filter that is being typed over.
+     *
+     * <p>A filter works from the keystroke that completes it, so there is no Enter to say it was meant. It
+     * is saved when you leave the bar, and here, when it stood long enough to have been read and is then
+     * changed. Adding to it is not changing it, or n:ger would be saved on the way to n:germany.
+     */
+    private static void noteEdit() {
+        long now = System.currentTimeMillis();
+        if (now - unsavedSince >= FILTER_READ_MS && !query.startsWith(unsavedQuery)) rememberFilter();
+        unsavedQuery = query;
+        unsavedSince = now;
+    }
+
+    /**
+     * Puts the filter in the bar into the history, once each time it is typed.
+     *
+     * <p>Not one that matched nothing: that is a typo, like a name with no results, which is not saved
+     * either. An m: filter always is, because the town cards it reads only load as you pan.
+     */
+    private static void rememberFilter() {
+        String text = unsavedQuery.trim();
+        unsavedQuery = "";
+        Filters f = activeFilters;
+        if (f == null || Filters.parse(text) == null) return;   // a name, or nothing typed at all
+        if (filterMatchKeys.isEmpty() && f.modes().isEmpty()) return;
+        TownyMapMod.rememberSearch("filter", text);
+    }
+
+    /** Closes the dropdown. Every way out of the bar comes through here, so no filter slips past the history. */
+    private static void unfocus() {
+        if (focused) rememberFilter();
+        focused = false;
     }
 
     private static void moveCaret(int to, boolean extend) {
@@ -753,7 +804,8 @@ public final class TownSearchOverlay {
         if (archiveDate > 0) {
             // Not a filter either, so whatever filter came before it goes -- same reason as the empty bar.
             if (filterActive || activeFilters != null) clearFilterHighlight();
-            return List.of(new Result("View archive: " + archiveDateLabel(archiveDate),
+            TownyMapMod.prepareArchive(archiveDate);
+            return List.of(new Result("View archive: " + TownyMapMod.formatArchiveDate(archiveDate),
                     null, 0, "archive", String.valueOf(archiveDate)));
         }
         // Filter query ("nationless", "residents>20", "chunks<10", "nation:Germany") — searches by property
@@ -820,7 +872,7 @@ public final class TownSearchOverlay {
         // type, so choosing one jumps and flashes the outline instead of opening a live town's popup.
         int ruinVersion = net.townymap.api.RuinedTownTracker.version();
         ArrayList<Result> ruinMatches = new ArrayList<>();
-        for (TownData ruin : net.townymap.api.RuinedTownTracker.ruinedFor(TownyMapMod.activeWorldKey())) {
+        for (TownData ruin : ruinsOnMap()) {
             if (!ruin.name().toLowerCase(Locale.ROOT).contains(needle)) continue;
             ruinMatches.add(new Result(ruinLabel(ruin), MapJumpTarget.ofTown(ruin),
                     score(ruin.name(), needle), "ruin", ruin.name()));
@@ -928,6 +980,12 @@ public final class TownSearchOverlay {
         return result;
     }
 
+    /** The ruins the map is drawing. None inside an archive: they are what is falling now, not on its date. */
+    private static List<TownData> ruinsOnMap() {
+        return TownyMapMod.isArchiveMode() ? List.of()
+                : net.townymap.api.RuinedTownTracker.ruinedFor(TownyMapMod.activeWorldKey());
+    }
+
     /** "Ruin: Mochizuki (fell 14h ago)" -- how long ago is what tells you whether it is still claimable. */
     private static String ruinLabel(TownData ruin) {
         String fell = net.townymap.api.RuinedTownTracker.fellAgo(ruin.key());
@@ -1020,7 +1078,7 @@ public final class TownSearchOverlay {
         if (!m.matches()) return 0;
         int d = Integer.parseInt(m.group(1)), mo = Integer.parseInt(m.group(2)), y = Integer.parseInt(m.group(3));
         if (y < 100) y += 2000;   // two-digit year → 20xx
-        if (d < 1 || d > 31 || mo < 1 || mo > 12) return 0;
+        if (mo < 1 || mo > 12 || d < 1 || d > java.time.YearMonth.of(y, mo).lengthOfMonth()) return 0;
         int yyyymmdd = y * 10000 + mo * 100 + d;
         // Per world: the Moon launched on 2026-08-30, so Terra Nostra's floor would accept dates it has
         // no captures for and send the user to an empty snapshot.
@@ -1028,35 +1086,33 @@ public final class TownSearchOverlay {
         return yyyymmdd >= floor ? yyyymmdd : 0;
     }
 
-    private static String archiveDateLabel(int yyyymmdd) {
-        int y = yyyymmdd / 10000, mo = (yyyymmdd / 100) % 100, d = yyyymmdd % 100;
-        String[] mon = {"", "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"};
-        return d + " " + mon[mo] + " " + y;
+    /** Empties the bar and shows the map as it was on a date. */
+    private static void openArchive(int yyyymmdd) {
+        clearSelection();
+        query = "";
+        clearFilterHighlight();
+        caret = 0;
+        selAnchor = -1;
+        invalidateResults();
+        TownyMapMod.openArchive(yyyymmdd);
     }
 
     private static void select(Result result) {
+        pendingRecent = null;   // this is the newer choice
         if ("archive".equals(result.type())) {
-            clearSelection();
-            query = "";
-            clearFilterHighlight();
-            caret = 0;
-            selAnchor = -1;
-            invalidateResults();
-            TownyMapMod.enterArchive(Integer.parseInt(result.name()));
+            openArchive(Integer.parseInt(result.name()));   // which remembers the date itself
             return;
         }
+        // Whatever you picked joins the history under the bar. Deliberately here and not in openSearch(),
+        // which info-panel links and the favourites dropdown also route through: those are browsing, not
+        // searching.
+        TownyMapMod.rememberSearch(result.type(), result.name());
         if ("ruin".equals(result.type())) {
             // The jump and the flash ARE the answer: the caller frames the outline from result.target().
-            // Kept out of the history on purpose -- a ruin is deleted within days, so a recent entry
-            // would soon point at nothing, and the history's reopen path only knows living towns.
             clearSelection();
             TownInfoOverlay.dismiss();
             return;
         }
-        // Everything past the archive branch is somewhere you can go back to, so it joins the history
-        // under the bar. Deliberately here and not in openSearch(), which info-panel links and the
-        // favourites dropdown also route through: those are browsing, not searching.
-        TownyMapMod.rememberSearch(result.type(), result.name());
         if ("town".equals(result.type())) {
             // Towns use the same rich popup as right-clicking the map (Route button + full details),
             // so the search bar and the map share one town GUI instead of a separate inline panel.
@@ -1088,9 +1144,9 @@ public final class TownSearchOverlay {
     /** Fully clears the search bar — query, focus, and any selected info panel. Called when the world
      *  map is reopened or panned, so a stale search/selection doesn't linger. */
     public static void reset() {
+        unfocus();   // first: it saves the filter, which the next lines take off the map
         query = "";
         clearFilterHighlight();
-        focused = false;
         selected = 0;
         caret = 0;
         selAnchor = -1;
@@ -1099,6 +1155,13 @@ public final class TownSearchOverlay {
         cachedNeedle = null;
         resetStack();
         clearSelection();
+    }
+
+    /** A newly opened map starts with a clean bar, and forgets a row still waiting for its archive. */
+    public static void onMapOpened() {
+        pendingRecent = null;
+        pendingJump = null;
+        reset();
     }
 
     /**
@@ -1131,9 +1194,10 @@ public final class TownSearchOverlay {
      */
     public static void openSearch(String type, String name) {
         if (name == null || name.isBlank()) return;
+        pendingRecent = null;
+        unfocus();
         query = name;
         selected = 0;
-        focused = false;
         caret = query.length();
         selAnchor = -1;
         textDragging = false;
@@ -1687,7 +1751,7 @@ public final class TownSearchOverlay {
                                              List<TownData> towns, List<String> favoriteTowns) {
         if (inside(mouseX, mouseY, x, y, FAVORITES_WIDTH, ROW_HEIGHT)) {
             favoritesOpen = !favoritesOpen;
-            focused = false;
+            unfocus();
             return ClickResult.consumedResult();
         }
 
@@ -1699,7 +1763,7 @@ public final class TownSearchOverlay {
                 if (inside(mouseX, mouseY, x, ty, FAVORITES_WIDTH, ROW_HEIGHT)) {
                     FavEntry fav = favorites.get(i);
                     favoritesOpen = false;
-                    focused = false;
+                    unfocus();
                     if (fav.town() != null) return ClickResult.jump(fav.town());
                     // Nations go to their capital, players to where they are — a favourite should take you
                     // somewhere, the same way a favourite town does.
@@ -1733,7 +1797,11 @@ public final class TownSearchOverlay {
             return nationTarget(fav.name(), nd, capital);
         }
         if ("player".equals(fav.type())) {
-            return TownyMapMod.playerJumpTarget(fav.name());
+            if (!TownyMapMod.isArchiveMode()) return TownyMapMod.playerJumpTarget(fav.name());
+            // A snapshot holds no positions, only which town each player lived in on that date.
+            TownyMapMod.ArchivePlayerInfo info = TownyMapMod.archivePlayerInfo(fav.name());
+            TownData home = info == null ? null : townByName(towns, info.town());
+            return home == null ? null : MapJumpTarget.ofTown(fav.name(), home);
         }
         return null;
     }
@@ -1798,9 +1866,22 @@ public final class TownSearchOverlay {
     private static int clearX1, clearY1, clearX2, clearY2;
     private static boolean clearVisible = false;
 
-    /** True if the click landed on the expand button; the caller opens the info panel. */
+    /** Where the bar was last scaled around, so a click can be taken back into its layout space. */
+    private static double barScaleCx, barScaleCy;
+
+    private static double unscaleBarX(double x) { return UiScale.active() ? UiScale.unscale(x, barScaleCx) : x; }
+    private static double unscaleBarY(double y) { return UiScale.active() ? UiScale.unscale(y, barScaleCy) : y; }
+
+    /**
+     * True if the click landed on the expand button; the caller opens the info panel.
+     *
+     * <p>The button is drawn inside the bar's scale, around the bar's centre, while its rect is kept in
+     * the bar's unscaled layout -- so the click has to be unscaled the same way first. Compared raw, the
+     * two stopped overlapping at all at UI Scale 80 % and below: the button could not be clicked.
+     */
     public static boolean isExpandClick(double mx, double my) {
-        return expandX2 > expandX1 && mx >= expandX1 && mx <= expandX2 && my >= expandY1 && my <= expandY2;
+        double x = unscaleBarX(mx), y = unscaleBarY(my);
+        return expandX2 > expandX1 && x >= expandX1 && x <= expandX2 && y >= expandY1 && y <= expandY2;
     }
 
     private static int left(int sw) {
@@ -1839,26 +1920,34 @@ public final class TownSearchOverlay {
     // ── Hint / history stack ─────────────────────────────────────────────────
 
     /**
-     * One row of the empty-bar stack: first the filter hints, then what you last opened from a search
-     * box. A hint carries only its text and is inert; a history row carries the kind and name its jump
-     * is resolved from, and never a position -- a town's centre moves as it claims and unclaims.
+     * One row of the empty-bar stack: first the filter hints, then what you last searched for. A hint
+     * carries only its text and is inert; a history row carries the search itself, which never holds a
+     * position -- a town's centre moves as it claims and unclaims.
      */
-    private record StackRow(String hint, String kind, String name, long atMs) {
+    private record StackRow(String hint, TownyMapConfig.RecentSearch recent) {
 
-        boolean isHistory() { return kind != null; }
+        boolean isHistory() { return recent != null; }
 
         String label(boolean stale) {
             if (hint != null) return hint;
-            // A one-letter tag, the same one the favourites dropdown uses, so the three kinds stay
-            // apart when they share a name.
+            // A one-letter tag, the same one the favourites dropdown uses, so the kinds stay apart when
+            // they share a name.
+            String kind = recent.kind();
             String letter = kind.substring(0, 1).toUpperCase(Locale.ROOT);
-            if (stale) return "§8" + letter + " " + name + "  " + ageLabel(atMs);
+            // Something looked up in an archive says which day it was. An archive's own name is its day.
+            String day = recent.archiveDate() > 0 && !"archive".equals(kind)
+                    ? "  " + TownyMapMod.formatArchiveDate(recent.archiveDate()) : "";
+            String age = "  " + ageLabel(recent.atMs());
+            if (stale) return "§8" + letter + " " + recent.name() + day + age;
             String tag = switch (kind) {
                 case "nation" -> "§9";
                 case "player" -> "§e";
+                case "ruin" -> "§c";
+                case "filter" -> "§a";
+                case "archive" -> "§d";
                 default -> "§7";
             };
-            return tag + letter + " §f" + name + "  §8" + ageLabel(atMs);
+            return tag + letter + " §f" + recent.name() + "§d" + day + "§8" + age;
         }
     }
 
@@ -1887,12 +1976,10 @@ public final class TownSearchOverlay {
         List<StackRow> rows = new ArrayList<>();
         // Mid-prompt the stack is the prompt: history underneath would just be somewhere else to look.
         if (prompt) {
-            rows.add(new StackRow("§fPlease enter a nation", null, null, 0L));
+            rows.add(new StackRow("§fPlease enter a nation", null));
         } else {
-            for (String hint : HINTS) rows.add(new StackRow(hint, null, null, 0L));
-            for (TownyMapConfig.RecentSearch r : TownyMapMod.recentSearches()) {
-                rows.add(new StackRow(null, r.kind(), r.name(), r.atMs()));
-            }
+            for (String hint : HINTS) rows.add(new StackRow(hint, null));
+            for (TownyMapConfig.RecentSearch r : TownyMapMod.recentSearches()) rows.add(new StackRow(null, r));
         }
         cachedStack = rows;
         Font tr = Minecraft.getInstance().font;
@@ -1908,34 +1995,48 @@ public final class TownSearchOverlay {
         return cachedStackWidth;
     }
 
-    /** Remembered towns that have dropped off the map, refreshed on a slow tick (never per frame). */
-    private static Set<String> staleRecents = Set.of();
+    /** Remembered searches with nothing left to open, refreshed on a slow tick (never per frame). */
+    private static Set<TownyMapConfig.RecentSearch> staleRecents = Set.of();
     private static long staleCheckedAt = 0L;
 
     /**
-     * Works out which remembered towns no longer exist.
+     * Works out which remembered searches lead nowhere now.
      *
-     * <p>Every answer is a scan of the whole town list -- getting on for six thousand entries -- so
+     * <p>Most answers are a scan of the whole town list -- getting on for six thousand entries -- so
      * asking once per visible row per frame was over a million string comparisons a second to grey out
      * at most four rows. Towns do not come and go between frames.
-     *
-     * <p>Only towns are dimmed. Nations and players resolve lazily, so a missing one usually means the
-     * detail has not arrived yet rather than that it is gone.
      */
     private static void refreshStaleRecents(List<StackRow> rows, List<TownData> towns) {
         long now = System.currentTimeMillis();
         if (now - staleCheckedAt < 2000L) return;
         staleCheckedAt = now;
         if (towns.isEmpty()) { staleRecents = Set.of(); return; }   // still loading: nothing is "gone" yet
-        Set<String> stale = new HashSet<>();
+        Set<TownyMapConfig.RecentSearch> stale = new HashSet<>();
         for (StackRow row : rows) {
-            if ("town".equals(row.kind()) && townByName(towns, row.name()) == null) stale.add(row.name());
+            if (row.isHistory() && leadsNowhere(row.recent(), towns)) stale.add(row.recent());
         }
         staleRecents = stale;
     }
 
+    /**
+     * Towns and ruins that are gone, and dates from before the world on screen had an archive. Nations and
+     * players resolve lazily, so a missing one usually means the detail has not arrived yet rather than
+     * that it is gone; and a filter always has something to run over.
+     */
+    private static boolean leadsNowhere(TownyMapConfig.RecentSearch r, List<TownData> towns) {
+        if (r.archiveDate() > 0) {   // what else its snapshot holds is not known until it has loaded
+            return r.archiveDate() < net.townymap.api.ArchiveClient.minDateFor(TownyMapMod.activeWorldKey());
+        }
+        boolean ruin = "ruin".equals(r.kind());
+        if (!ruin && !"town".equals(r.kind())) return false;
+        if (townByName(towns, r.name()) != null) return false;
+        // No ruins at all is not the same as this one being gone: the layer may be off, or still loading.
+        return !ruin || (net.townymap.api.RuinedTownTracker.hasLoaded()
+                && townByName(ruinsOnMap(), r.name()) == null);
+    }
+
     private static boolean isStale(StackRow row) {
-        return "town".equals(row.kind()) && staleRecents.contains(row.name());
+        return row.isHistory() && staleRecents.contains(row.recent());
     }
 
     private static int clampStackOffset(int offset, int total) {
@@ -2011,7 +2112,7 @@ public final class TownSearchOverlay {
     }
 
     private static boolean leftMouseHeld(Minecraft mc) {
-        return mc.mouseHandler != null && mc.mouseHandler.isLeftPressed();
+        return mc.mouseHandler != null && net.townymap.input.MouseButtons.leftHeld(mc);
     }
 
     private static void resetStack() {
@@ -2065,16 +2166,72 @@ public final class TownSearchOverlay {
         stackOffset = clampStackOffset(stackOffset, rows.size());
     }
 
-    /** Re-opens a remembered search: its panel or popup, plus a jump to wherever it is now. */
+    /** Re-opens a remembered search, going back to the archive it was made in first if it has to. */
     private static ClickResult openRecent(StackRow row, List<TownData> towns) {
+        TownyMapConfig.RecentSearch r = row.recent();
         resetStack();
-        TownData town = "town".equals(row.kind()) ? townByName(towns, row.name()) : null;
+        unfocus();
+        pendingRecent = null;
+        if ("archive".equals(r.kind())) {
+            openArchive(r.archiveDate());
+            return ClickResult.consumedResult();
+        }
         // Re-using a row is a search too, so it moves back to the top; otherwise the row you open most
         // would drift down the list while rows you opened once sat above it.
-        TownyMapMod.rememberSearch(row.kind(), row.name());
-        openSearch(row.kind(), row.name());   // fills the bar, drops focus, raises the popup or panel
+        TownyMapMod.rememberSearch(r.kind(), r.name(), r.archiveDate());
+        if (r.archiveDate() > 0 && r.archiveDate() != TownyMapMod.archiveDate()) {
+            TownInfoOverlay.dismiss();   // a card from the date being left
+            pendingRecent = r;
+            TownyMapMod.enterArchive(r.archiveDate());
+            return ClickResult.consumedResult();
+        }
+        return reopen(r, towns);
+    }
+
+    /** Opens a row that had to wait for its archive. If that never loaded, the banner is saying why. */
+    private static void tickPendingRecent(List<TownData> towns) {
+        if (pendingRecent == null || TownyMapMod.isArchiveLoading()) return;
+        TownyMapConfig.RecentSearch r = pendingRecent;
+        pendingRecent = null;
+        if (TownyMapMod.archiveDate() == r.archiveDate()) pendingJump = reopen(r, towns).target();
+    }
+
+    /** The jump for a row that has just been opened that way, or null. The map asks once a frame. */
+    public static MapJumpTarget takePendingJump() {
+        MapJumpTarget jump = pendingJump;
+        pendingJump = null;
+        return jump;
+    }
+
+    /** Runs a remembered search on the map as it is: its popup, panel or filter, and a jump to it. */
+    private static ClickResult reopen(TownyMapConfig.RecentSearch r, List<TownData> towns) {
+        TownInfoOverlay.dismiss();
+        if ("filter".equals(r.kind())) {
+            // As though it had just been typed. The bar stays open, and the next frame reads it, filters
+            // the map and lists what matched.
+            query = r.name();
+            caret = query.length();
+            selAnchor = -1;
+            selected = 0;
+            focused = true;
+            invalidateResults();
+            return ClickResult.consumedResult();
+        }
+        String kind = r.kind();
+        if ("ruin".equals(kind)) {
+            TownData ruin = townByName(ruinsOnMap(), r.name());
+            if (ruin != null) {
+                openSearch(kind, r.name());
+                clearSelection();   // no panel for a ruin: as when you first picked it, the flash is the answer
+                return ClickResult.jump(ruin);
+            }
+            // Reclaimed, deleted, or just not being shown. The town's card tells those apart.
+            kind = "town";
+        }
+        openSearch(kind, r.name());   // fills the bar and raises the popup or panel
+        TownData town = "town".equals(kind) ? townByName(towns, r.name()) : null;
         if (town != null) return ClickResult.jump(town);
-        MapJumpTarget target = favoriteTarget(new FavEntry(row.kind(), row.name(), null), towns);
+        MapJumpTarget target = favoriteTarget(new FavEntry(kind, r.name(), null), towns);
         return target != null ? ClickResult.jump(target) : ClickResult.consumedResult();
     }
 
@@ -2256,7 +2413,7 @@ public final class TownSearchOverlay {
 
     /** Closes the dropdown but keeps the query and the map dimming, so a filter survives panning. */
     public static void unfocusKeepingFilter() {
-        focused = false;
+        unfocus();
         selAnchor = -1;
         textDragging = false;
         clearSelection();
@@ -2335,7 +2492,7 @@ public final class TownSearchOverlay {
         // only when asked for: a plain "nationless" means living towns, though every ruin is nationless.
         // A ruin has no nation and no residents, so it can pass only the terms a ruin can satisfy.
         if (f.modes().contains("ruins") && f.nations().isEmpty() && f.residents().isEmpty()) {
-            for (TownData ruin : net.townymap.api.RuinedTownTracker.ruinedFor(TownyMapMod.activeWorldKey())) {
+            for (TownData ruin : ruinsOnMap()) {
                 if (!f.text().isEmpty() && !ruin.name().toLowerCase(Locale.ROOT).contains(f.text())) continue;
                 int chunks = ruin.approximateChunks();
                 if (!f.chunks().isEmpty() && !Filters.passes(chunks, f.chunks())) continue;

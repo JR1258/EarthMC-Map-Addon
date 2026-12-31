@@ -233,6 +233,9 @@ public class WorldMapRenderer {
     private int flashVersion = 0;
     private int lastStatusMode = -1;
     private int lastStatusDetailsSize = -1;
+    /** The card cache's change counter at the last scan. The size alone missed a card being REPLACED:
+     *  a right-click that found a town newly Open updated its card, and the highlight stayed as it was. */
+    private int lastStatusDetailsVersion = -1;
     private int lastStatusFavVersion = -1;
 
     // Render source for the frame. In the Meganations/Alliances modes this is a recoloured copy of the town
@@ -691,12 +694,15 @@ public class WorldMapRenderer {
     private void refreshStatusHighlightKeys(Map<String, TownPopupData> townDetails) {
         int mode = config.townStatusOverlayMode;
         int detailsSize = townDetails.size();
+        int detailsVersion = net.townymap.TownyMapMod.townDetailsVersion();
         if (mode == lastStatusMode && detailsSize == lastStatusDetailsSize
+                && detailsVersion == lastStatusDetailsVersion
                 && favoritesVersion == lastStatusFavVersion) {
             return;
         }
         lastStatusMode = mode;
         lastStatusDetailsSize = detailsSize;
+        lastStatusDetailsVersion = detailsVersion;
         lastStatusFavVersion = favoritesVersion;
 
         Set<String> next;

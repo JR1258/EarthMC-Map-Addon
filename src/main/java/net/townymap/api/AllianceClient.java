@@ -44,8 +44,23 @@ public final class AllianceClient {
                            Set<String> nationsLower, List<String> nations,
                            int outlineRgb, int fillRgb) {}
 
+    /**
+     * Gap between the per-alliance requests. Sent back to back, the 17 of them were refused partway
+     * through on 10 of 13 refreshes in one evening (2026-12-31), every one of which threw the whole
+     * refresh away. Spread over about fifteen seconds they are one request a second -- unhurried for a
+     * list that changes a few times a week.
+     */
+    private static final long REQUEST_GAP_MS = 900L;
+
+    /** How long the source last asked us to wait (Retry-After), in ms, or 0 if it has not asked. */
+    private volatile long retryAfterMs = 0L;
+
+    /** The wait the source asked for on its last refusal, or 0. Read by the caller to pace its retry. */
+    public long retryAfterMs() { return retryAfterMs; }
+
     /** Fetches and parses every alliance. Blocking — call off the render thread. Empty list on any failure. */
     public List<Alliance> fetch() {
+        retryAfterMs = 0L;
         try {
             HttpResponse<byte[]> listResp = net.townymap.util.HttpStack.client().send(
                     HttpRequest.newBuilder(URI.create(BASE + "/alliances"))
@@ -55,6 +70,7 @@ public final class AllianceClient {
                             .GET().build(),
                     HttpResponse.BodyHandlers.ofByteArray());
             if (listResp.statusCode() / 100 != 2) {
+                if (listResp.statusCode() == 429) retryAfterMs = retryAfter(listResp);
                 LOGGER.warn("[TownyMap] Alliance list GET → HTTP {}", listResp.statusCode());
                 return List.of();
             }
@@ -67,7 +83,10 @@ public final class AllianceClient {
             // leave most nations unlabelled until the next refresh.
             List<Alliance> out = new ArrayList<>();
             try {
+                boolean first = true;
                 for (String name : listEl.getAsJsonObject().keySet()) {   // { "African Union": "uuid", … }
+                    if (!first) Thread.sleep(REQUEST_GAP_MS);
+                    first = false;
                     Alliance a = fetchOne(name);
                     if (a != null) out.add(a);
                 }
@@ -98,7 +117,10 @@ public final class AllianceClient {
                             .POST(HttpRequest.BodyPublishers.ofString(body.toString(), StandardCharsets.UTF_8))
                             .build(),
                     HttpResponse.BodyHandlers.ofByteArray());
-            if (resp.statusCode() == 429) throw new RateLimited();
+            if (resp.statusCode() == 429) {
+                retryAfterMs = retryAfter(resp);
+                throw new RateLimited();
+            }
             if (resp.statusCode() / 100 != 2) return null;
             JsonElement el = JsonParser.parseString(decode(resp));
             return el.isJsonObject() ? parseModel(el.getAsJsonObject()) : null;
@@ -106,6 +128,26 @@ public final class AllianceClient {
             throw e;                       // the loop above needs to see this one, not swallow it
         } catch (Exception e) {
             return null;
+        }
+    }
+
+    /**
+     * The wait a refusal asks for, from its Retry-After header, in ms: either seconds or an HTTP date.
+     * 0 when the header is missing or unreadable, which leaves the caller's own back-off in charge.
+     */
+    private static long retryAfter(HttpResponse<?> resp) {
+        String v = resp.headers().firstValue("Retry-After").orElse(null);
+        if (v == null || v.isBlank()) return 0L;
+        try {
+            return Math.max(0L, Long.parseLong(v.trim()) * 1000L);
+        } catch (NumberFormatException notSeconds) {
+            try {
+                long at = java.time.ZonedDateTime.parse(v.trim(),
+                        java.time.format.DateTimeFormatter.RFC_1123_DATE_TIME).toInstant().toEpochMilli();
+                return Math.max(0L, at - System.currentTimeMillis());
+            } catch (RuntimeException unreadable) {
+                return 0L;
+            }
         }
     }
 

@@ -68,6 +68,9 @@ public class TownyMapConfigScreen extends Screen {
     private static final Map<String, String> DESCRIPTIONS = Map.ofEntries(
             Map.entry("EarthMC Only",
                     "Only run on EarthMC. Turn off to use the overlay on any server."),
+            Map.entry("Update Notices",
+                    "Shows a popup when a new version is out, then reminds you in chat once a day. Looks at "
+                    + "the mod's GitHub page at launch; off, it never does."),
             Map.entry("EarthMC Map In Nether",
                     "The map covers the overworld only. Choose whether to hide it in the Nether or convert coordinates."),
             Map.entry("Smooth Town Outlines",
@@ -170,6 +173,7 @@ public class TownyMapConfigScreen extends Screen {
     private EditBox apiKeyField;    // Advanced → the EarthMC API key, shown masked
     private Button screenshotKeyButton;
     private Button refreshKeyButton;
+    private Button updateButton;     // General → the version, and whether there is a newer one
     private Button statsKeyButton;   // Advanced → rebind the clean-map-screenshot key
     private boolean awaitingScreenshotKey;
     private boolean awaitingRefreshKey;
@@ -239,6 +243,10 @@ public class TownyMapConfigScreen extends Screen {
                         TownyMapConfigScreen::netherModeText, v -> cfg.netherMode = v),
                 () -> cfg.netherMode == DEFAULTS.netherMode,
                 () -> cfg.netherMode = DEFAULTS.netherMode);
+        option("Update Notices", onOff(cfg.updateNoticesEnabled, v -> cfg.updateNoticesEnabled = v),
+                () -> cfg.updateNoticesEnabled == DEFAULTS.updateNoticesEnabled,
+                () -> cfg.updateNoticesEnabled = DEFAULTS.updateNoticesEnabled);
+        updateButton = action(TownyMapMod.updateLabel(), () -> TownyMapMod.onUpdateButton(this));
 
         section("Minimap");
         option("Town Names", cycle(cfg.minimapTownNameMode, new int[]{0, 1, 2, 3},
@@ -532,11 +540,12 @@ public class TownyMapConfigScreen extends Screen {
         this.addRenderableWidget(control);
     }
 
-    private void action(String label, Runnable onClick) {
+    private Button action(String label, Runnable onClick) {
         Button b = Button.builder(Component.literal(label), x -> onClick.run())
                 .bounds(contentLeft, 0, Math.max(40, contentRight - contentLeft), 20).build();
         rows.add(new Row(label, b, null, true, null, currentCategory));
         this.addRenderableWidget(b);
+        return b;
     }
 
     private CycleButton<Boolean> onOff(boolean value, Consumer<Boolean> setter) {
@@ -806,6 +815,9 @@ public class TownyMapConfigScreen extends Screen {
     @Override
     public void tick() {
         super.tick();
+        // The answer comes from GitHub a moment after the click, so this one label is kept live.
+        String update = TownyMapMod.updateLabel();
+        if (!update.equals(updateButton.getMessage().getString())) updateButton.setMessage(Component.literal(update));
         // Deliberately no rebuild for the capture countdown. rebuildWidgets() recreates the key box,
         // which is never prefilled, so ticking a label would wipe whatever was being typed into it --
         // and the window is normally counting down with this screen closed anyway. The label is read
@@ -894,7 +906,7 @@ public class TownyMapConfigScreen extends Screen {
     private void submitArchive() {
         int date = TownSearchOverlay.parseArchiveDate(archiveField.getValue());
         if (date > 0) {
-            TownyMapMod.enterArchive(date);
+            TownyMapMod.openArchive(date);
             this.onClose();
         } else {
             archiveField.setValue("");   // reject malformed / pre-17-Apr-2026 input; placeholder re-guides

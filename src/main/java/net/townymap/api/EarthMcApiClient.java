@@ -890,7 +890,12 @@ public class EarthMcApiClient {
 
     /** On-demand for ONE focused nation: BOTH the active-resident count and the bonus-drop projection from
      *  a single /nations fetch + a single resident-timestamp pass (was two separate fetches). The /nations
-     *  request is gated to avoid the 429 storms that hid the inactive/bonus rows. */
+     *  request is gated to avoid the 429 storms that hid the inactive/bonus rows.
+     *
+     *  <p>Completes with null when the lookup FAILED -- no key, a refusal, a batch that did not come back --
+     *  and with {@link NationResidentStats#NONE} only when there is genuinely nothing to project. The
+     *  caller retries the first soon and keeps the second; both used to arrive as NONE, so one refusal was
+     *  remembered as an answer for the rest of the session. */
     public CompletableFuture<NationResidentStats> fetchNationResidentStats(String nationName) {
         return CompletableFuture.supplyAsync(() -> {
             if (nationName == null || nationName.isBlank()) return NationResidentStats.NONE;
@@ -901,12 +906,12 @@ public class EarthMcApiClient {
                 body.add("query", q);
                 template(body, "name", "stats", "residents");
                 String json = postGated(BASE + "/nations", body.toString());
-                if (json == null) return NationResidentStats.NONE;
+                if (json == null) return null;
                 JsonArray arr = JsonParser.parseString(json).getAsJsonArray();
                 if (arr.isEmpty()) return NationResidentStats.NONE;
                 return computeResidentStats(arr.get(0).getAsJsonObject());
             } catch (RuntimeException e) {
-                return NationResidentStats.NONE;
+                return null;
             }
         }, executor);
     }
@@ -920,7 +925,7 @@ public class EarthMcApiClient {
         if (n > MAX_NATION_RESIDENT_LOOKUP) return NationResidentStats.NONE;   // too many → skip both
         long now = System.currentTimeMillis();
         java.util.List<Long> dates = collectRemovalDates(ids, now);
-        if (dates == null) return NationResidentStats.NONE;                    // a batch failed → unreliable
+        if (dates == null) return null;                                         // a batch failed → retry
         int returned = dates.size();
         int activeReturned = 0;
         for (long d : dates) if (d > now) activeReturned++;
@@ -1100,12 +1105,12 @@ public class EarthMcApiClient {
                 body.add("query", q);
                 template(body, "name", "stats", "residents");
                 String json = postGated(BASE + "/towns", body.toString());
-                if (json == null) return TownOverclaimProjection.NONE;
+                if (json == null) return null;   // not answered: the caller retries soon
                 JsonArray arr = JsonParser.parseString(json).getAsJsonArray();
                 if (arr.isEmpty()) return TownOverclaimProjection.NONE;
                 return computeTownOverclaim(arr.get(0).getAsJsonObject());
             } catch (RuntimeException e) {
-                return TownOverclaimProjection.NONE;
+                return null;
             }
         }, executor);
     }
@@ -1127,7 +1132,7 @@ public class EarthMcApiClient {
         if (ids.isEmpty() || ids.size() > MAX_RESIDENT_LOOKUP) return TownOverclaimProjection.NONE;
         long now = System.currentTimeMillis();
         java.util.List<Long> dates = collectRemovalDates(ids, now);
-        if (dates == null) return TownOverclaimProjection.NONE;
+        if (dates == null) return null;   // a batch failed: an answer later, not "never" now
 
         // Soonest purge first. Residents the API omits (opted out) never appear, so they are treated as
         // never purging — that keeps the estimate conservative rather than inventing an earlier date.
@@ -1546,7 +1551,18 @@ public class EarthMcApiClient {
                 noteKeyRefused(resp.statusCode());
                 return null;
             }
-            LOGGER.warn("[TownyMap] EarthMC API {} -> HTTP {}", url, resp.statusCode());
+            // As post() does: /map/v1/town answers a plain 404 for a town it does not know, which is an
+            // answer, not a fault -- one warning per such lookup buried the log.
+            if (resp.statusCode() == 404) {
+                LOGGER.debug("[TownyMap] EarthMC API {} -> 404", url);
+            } else if (resp.statusCode() == 429) {
+                if (rateLimitLogged.compareAndSet(false, true)) {
+                    LOGGER.warn("[TownyMap] EarthMC API is rate-limiting us (HTTP 429). Lookups will fail"
+                            + " until it clears.");
+                }
+            } else {
+                LOGGER.warn("[TownyMap] EarthMC API {} -> HTTP {}", url, resp.statusCode());
+            }
         } catch (Exception e) {
             LOGGER.warn("[TownyMap] EarthMC API request failed: {}", e.getMessage());
         }

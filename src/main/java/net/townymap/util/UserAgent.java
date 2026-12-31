@@ -33,7 +33,8 @@ public final class UserAgent {
         return ua;
     }
 
-    private static String version(String modId) {
+    /** A loaded mod's version, or the game's for "minecraft"; "unknown" if there is no telling. */
+    public static String version(String modId) {
         try {
             return FabricLoader.getInstance().getModContainer(modId)
                     .map(m -> m.getMetadata().getVersion().getFriendlyString())

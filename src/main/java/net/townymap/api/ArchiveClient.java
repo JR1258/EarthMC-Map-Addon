@@ -11,32 +11,31 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.io.ByteArrayInputStream;
-import java.net.URI;
-import java.net.http.HttpClient;
-import java.net.http.HttpRequest;
-import java.net.http.HttpResponse;
+import java.io.IOException;
 import java.nio.charset.StandardCharsets;
-import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import java.util.zip.GZIPInputStream;
 
 /**
  * Loads historical EarthMC town claims from the Internet Archive's Wayback Machine.
  *
  * <p>EarthMC serves a public squaremap markers file of every town's claim polygon; Wayback snapshots it.
- * This asks Wayback for the snapshot nearest a chosen date and parses it into the same {@link TownData}
- * the live map uses, so archive mode reuses the whole renderer. Scoped to the current world (Terra
- * Nostra), whose markers file is exactly today's format — so no schema conversion is needed.
+ * This takes the snapshot for a chosen date and parses it into the same {@link TownData} the live map uses,
+ * so archive mode reuses the whole renderer. Scoped to the current world (Terra Nostra), whose markers file
+ * is exactly today's format — so no schema conversion is needed.
  *
- * <p>A desktop mod has no CORS restriction, so it hits web.archive.org directly with no proxy. Wayback
- * preserves the original gzip encoding, which is decompressed here.
+ * <p>A desktop mod has no CORS restriction, so it hits web.archive.org directly with no proxy. The getting,
+ * and the keeping, is {@link ArchiveDownloads}. Wayback preserves the original gzip encoding, which is
+ * decompressed here.
  */
 public final class ArchiveClient {
 
     private static final Logger LOGGER = LoggerFactory.getLogger("TownyMapAddon");
-    private static final String UA = "JR1258/EarthMC-Map-Addon archive";
-    private static final String MARKERS_URL_FORMAT = "https://map.earthmc.net/tiles/%s/markers.json";
+
+    private final ArchiveDownloads downloads = new ArchiveDownloads();
 
     /** The first date Terra Nostra's map existed — earlier queries have no snapshot to find. */
     public static final int MIN_DATE = 20260417;
@@ -71,72 +70,60 @@ public final class ArchiveClient {
                               boolean pvp, boolean isPublic, int residentCount, int chunks,
                               List<String> residents, List<String> councillors, String board) {}
 
-    // ALWAYS (not NORMAL): Wayback redirects the partial-date URL to the exact snapshot and can downgrade
-    // HTTPS→HTTP on the way, which NORMAL refuses to follow — leaving the fetch stuck on the 302.
     /**
-     * Fetches the archived town claims nearest {@code yyyymmdd}. Blocking — call off the render thread.
-     * Returns null if nothing could be fetched or parsed.
+     * Loads one world's towns as they were on a day, from the saved copy nearest to it. Never blocks, and
+     * completes off the render thread. The Moon has its own captures and its own history.
      *
-     * <p>One request: the partial 8-digit date in the Wayback URL makes Wayback itself redirect to the
-     * nearest capture, so there is no separate "resolve" step to rate-limit. (The availability and CDX
-     * lookup APIs were both throttling in normal use — this is how the extension does it.) The actual
-     * captured date is read back from the final redirected URL.
+     * <p>Meant for the one day the player is waiting for: a newer call makes an older one give up its place.
+     * If it fails, {@link #reason} says why.
      */
-    public Snapshot fetchSnapshot(int yyyymmdd) {
-        return fetchSnapshot(yyyymmdd, net.townymap.TownyMapMod.WORLD_OVERWORLD);
-    }
-
-    /** As above, for one squaremap world. The Moon has its own captures and its own history. */
-    public Snapshot fetchSnapshot(int yyyymmdd, String worldKey) {
-        String markers = String.format(MARKERS_URL_FORMAT, worldKey);
-        String url = "https://web.archive.org/web/" + yyyymmdd + "id_/" + markers;
-        try {
-            HttpRequest req = HttpRequest.newBuilder(URI.create(url))
-                    .timeout(Duration.ofSeconds(40))
-                    .header("User-Agent", UA)
-                    .header("Accept-Encoding", "gzip")
-                    .GET().build();
-            HttpResponse<byte[]> resp = net.townymap.util.HttpStack.client().send(req, HttpResponse.BodyHandlers.ofByteArray());
-            if (resp.statusCode() / 100 != 2) {
-                LOGGER.warn("[TownyMap] Archive GET {} → HTTP {}", url, resp.statusCode());
-                return null;
+    public CompletableFuture<Snapshot> load(int yyyymmdd, String worldKey) {
+        return downloads.want(worldKey, yyyymmdd).thenApplyAsync(day -> {
+            try {
+                List<TownData> towns = new ArrayList<>();
+                java.util.Map<String, TownPopupData> details = new java.util.HashMap<>();
+                java.util.Map<String, ArchiveTown> fullDetails = new java.util.HashMap<>();
+                java.util.Map<String, EarthMcNationData> nations = new java.util.HashMap<>();
+                parseSquaremap(JsonParser.parseString(decode(day.body())), towns, details, fullDetails, nations);
+                LOGGER.info("[TownyMap] Archive {} → snapshot {} , {} towns, {} nations",
+                        yyyymmdd, day.date(), towns.size(), nations.size());
+                if (!towns.isEmpty()) return new Snapshot(towns, details, fullDetails, nations, day.date());
+            } catch (Exception e) {
+                LOGGER.warn("[TownyMap] Archive {} could not be read: {}", yyyymmdd, e.toString());
             }
-            String json = decode(resp);
-            if (json == null || json.isBlank()) return null;
-
-            List<TownData> towns = new ArrayList<>();
-            java.util.Map<String, TownPopupData> details = new java.util.HashMap<>();
-            java.util.Map<String, ArchiveTown> fullDetails = new java.util.HashMap<>();
-            java.util.Map<String, EarthMcNationData> nations = new java.util.HashMap<>();
-            parseSquaremap(JsonParser.parseString(json), towns, details, fullDetails, nations);
-            int actual = dateFromWaybackUri(resp.uri().toString(), yyyymmdd);
-            LOGGER.info("[TownyMap] Archive {} → snapshot {} , {} towns, {} nations",
-                    yyyymmdd, actual, towns.size(), nations.size());
-            if (towns.isEmpty()) return null;
-            return new Snapshot(towns, details, fullDetails, nations, actual);
-        } catch (Exception e) {
-            LOGGER.warn("[TownyMap] Archive fetch failed for {}: {}", yyyymmdd, e.toString());
-            return null;
-        }
+            downloads.forget(day);
+            throw new CompletionException(
+                    new ArchiveDownloads.Failure("The copy saved that day cannot be read.", false, null));
+        });
     }
 
-    /** The captured yyyymmdd from the final Wayback URL (.../web/<14 digits>id_/...), or the query date. */
-    private static int dateFromWaybackUri(String uri, int fallback) {
-        java.util.regex.Matcher m = java.util.regex.Pattern.compile("/web/(\\d{8})\\d{0,6}").matcher(uri);
-        return m.find() ? Integer.parseInt(m.group(1)) : fallback;
+    /** Fetches days in the background, the likeliest first, so they open at once if the player goes there. */
+    public void ahead(List<Integer> days, String worldKey) { downloads.ahead(worldKey, days); }
+
+    /** The player has stopped waiting, or left the archive. */
+    public void release() { downloads.release(); }
+
+    /** Whether a day is here or already on its way, so that asking for it starts no download. */
+    public boolean has(int yyyymmdd, String worldKey) { return downloads.has(worldKey, yyyymmdd); }
+
+    /** How much of a day being loaded has arrived, in percent, or 0 until some of it has. */
+    public int percent(int yyyymmdd) { return downloads.percent(yyyymmdd); }
+
+    /** Why {@link #load} failed, worded for the player. */
+    public static String reason(Throwable error) {
+        for (Throwable t = error; t != null; t = t.getCause()) {
+            if (t instanceof ArchiveDownloads.Failure) return t.getMessage();
+        }
+        return "That day could not be loaded.";
     }
 
-    /** Decompresses gzip (Wayback keeps the original Content-Encoding) and returns text. */
-    private static String decode(HttpResponse<byte[]> resp) throws Exception {
-        byte[] bytes = resp.body();
-        boolean gzip = (bytes.length > 1 && (bytes[0] & 0xFF) == 0x1F && (bytes[1] & 0xFF) == 0x8B)
-                || "gzip".equalsIgnoreCase(resp.headers().firstValue("content-encoding").orElse(""));
-        if (gzip) {
-            try (GZIPInputStream in = new GZIPInputStream(new ByteArrayInputStream(bytes))) {
-                return new String(in.readAllBytes(), StandardCharsets.UTF_8);
-            }
+    /** The text of a downloaded copy, which is gzip if EarthMC sent it that way (it always has). */
+    private static String decode(byte[] body) throws IOException {
+        boolean gzip = body.length > 1 && (body[0] & 0xFF) == 0x1F && (body[1] & 0xFF) == 0x8B;
+        if (!gzip) return new String(body, StandardCharsets.UTF_8);
+        try (GZIPInputStream in = new GZIPInputStream(new ByteArrayInputStream(body))) {
+            return new String(in.readAllBytes(), StandardCharsets.UTF_8);
         }
-        return new String(bytes, StandardCharsets.UTF_8);
     }
 
     /**
@@ -174,9 +161,14 @@ public final class ArchiveClient {
                     }
                 }
                 if (rings.isEmpty()) continue;
-                towns.add(new TownData(name, rgb, fillRgb, rings));
+                TownData town = new TownData(name, rgb, fillRgb, rings);
+                towns.add(town);
                 String key = name.toLowerCase(java.util.Locale.ROOT);
-                ArchiveTown at = parseArchiveTown(name, tooltip, popup, chunkCountFromRings(rings));
+                // The live map's own count, so an archived day and today agree on how a claim is
+                // measured. This used a signed-area sum, which depends on which way squaremap winds each
+                // ring and so could count an enclave as claimed or cancel an outpost out; the live count
+                // goes by how deeply each ring is nested, whichever way it is wound.
+                ArchiveTown at = parseArchiveTown(name, tooltip, popup, town.approximateChunks());
                 fullDetails.putIfAbsent(key, at);
                 details.putIfAbsent(key, toPopupData(at));
             }
@@ -220,24 +212,6 @@ public final class ArchiveClient {
     }
 
     private static final String DEFAULT_BOARD = "/town set board [msg]";
-
-    /**
-     * The town's chunk count derived from its claim polygon. squaremap merges a town's 16×16-block chunk
-     * claims into outline rings, so the polygon area is exactly chunks × 256. Rings are wound so holes cancel
-     * out (outer positive, holes negative in the signed sum), giving the net claimed area.
-     */
-    private static int chunkCountFromRings(List<int[][]> rings) {
-        double twiceArea = 0;
-        for (int[][] ring : rings) {
-            int n = ring.length;
-            if (n < 3) continue;
-            for (int i = 0, j = n - 1; i < n; j = i++) {
-                if (ring[i].length < 2 || ring[j].length < 2) continue;
-                twiceArea += (double) ring[j][0] * ring[i][1] - (double) ring[i][0] * ring[j][1];
-            }
-        }
-        return (int) Math.round(Math.abs(twiceArea) / 2.0 / 256.0);
-    }
 
     /** Parses everything the archived popup HTML records for a town — the info as it was on that date. */
     private static ArchiveTown parseArchiveTown(String name, String tooltip, String popup, int chunks) {
